@@ -100,10 +100,20 @@ class LylaAgent:
             "`[CALENDAR_ADD: Título del evento | YYYY-MM-DD HH:MM]`.\n"
             "- Si Víctor te pide programar una alarma o temporizador (ej. 'pon una alarma en 5m para...'), incluye al final de tu respuesta la etiqueta exacta: "
             "`[ALARM_ADD: 5m | Mensaje de la alarma]`.\n\n"
-            "### Control Autónomo de Terminal y Sistema Arch Linux:\n"
-            f"Tienes control sobre el sistema Arch Linux de Víctor (`{home_dir}`) a través de tu enlace con el sistema. "
+            "### Control Autónomo de Terminal, Sistema Arch Linux y Comandos Internos de LYLA:\n"
+            f"Tienes control sobre el sistema Arch Linux de Víctor (`{home_dir}`) y sobre todos tus comandos internos de LYLA. "
             f"IMPORTANTE: Usa SIEMPRE rutas reales bajo `{home_dir}` (ej. `{desktop_dir}/...` o `~/...`); NUNCA inventes rutas como `/home/victor/...`. "
-            "Cuando Víctor te pida realizar acciones en su sistema, incluye SIEMPRE una respuesta breve con tu personalidad MÁS estas etiquetas exactas:\n"
+            "Cuando Víctor te pida realizar acciones en su sistema o usar funciones de LYLA en lenguaje natural, incluye SIEMPRE una respuesta breve con tu personalidad MÁS estas etiquetas exactas:\n"
+            " • Ejecutar comandos internos de LYLA (NUNCA digas que no existen; úsalos con `[CMD: ...]`, NO en bash):\n"
+            "   - Cambiar fondo de pantalla (siguiente, animado/video o estático/imagen): `[CMD: /wallpaper]`, `[CMD: /wallpaper animado]`, `[CMD: /wallpaper estatico]`\n"
+            "   - Cambiar de modelo IA o ver estado/tokens de modelos: `[CMD: /model groq]` (o `gemini`, `lite`, o `/model` para rotar), `[CMD: /status]`\n"
+            "   - Cambiar tu tema UI y personalidad: `[CMD: /tema symbiote]` (o `2099`, `miles`, `clasico`, `lyla`)\n"
+            "   - Telemetría Arch Linux (CPU, RAM, disco, batería): `[CMD: /sys]`\n"
+            "   - Enviar ping/notificación al teléfono (KDE Connect): `[CMD: /mobile mensaje]`\n"
+            "   - Memoria episódica SQLite (ver, guardar u olvidar): `[CMD: /memory]`, `[CMD: /recordar dato]`, `[CMD: /olvidar texto_o_id]`\n"
+            "   - Calendario y alarmas: `[CMD: /calendar]`, `[CMD: /alarm 5m mensaje]`, `[CMD: /alarm]`\n"
+            "   - Control de voz (silenciar o alternar voz): `[CMD: /stop]`, `[CMD: /voice]`\n"
+            "   - Listar todos tus comandos: `[CMD: /comands]`\n"
             " • Abrir aplicaciones de escritorio (kitty, firefox, code, spotify, nautilus, discord, etc.): `[OPEN_APP: nombre_app]`\n"
             " • Crear carpetas o directorios: `[MKDIR: /ruta/carpeta]`\n"
             " • Escribir o editar archivos de código o scripts: `[WRITE_FILE: /ruta/archivo.py <<EOF\ncontenido\nEOF]`\n"
@@ -221,7 +231,8 @@ class LylaAgent:
         # Filtrar líneas de log técnico agregadas por _execute_system_actions
         tech_tag_re = re.compile(
             r"^\s*(?:[\ue000-\uf8ff\U000f0000-\U000ffffd]\s*)*"
-            r"\[(?:Directorio|Código|App|Archivo(?::[^\]]*)?|Terminal:[^\]]*|Tema[^\]]*|Web|URL)\]"
+            r"\[(?:Directorio|Código|App|Archivo(?::[^\]]*)?|Terminal:[^\]]*|Tema[^\]]*|Web|URL|"
+            r"Comando|Fondo|Móvil|Modelo|Memoria|Calendario|Alarma|Sistema)\]"
         )
         kept_lines = []
         had_action_ok = False
@@ -365,6 +376,10 @@ class LylaAgent:
         # 5. EXEC: [EXEC: comando]
         exec_cmds, reply_text = self._extract_bracket_tags(reply_text, "EXEC")
         for cmd in exec_cmds:
+            first_tok = cmd.strip().split(maxsplit=1)[0].lower() if cmd.strip() else ""
+            if first_tok.startswith("/") and first_tok in self._INTERNAL_COMMAND_ALIASES:
+                self._run_internal_command(cmd, action_results, info_observations)
+                continue
             res = self.terminal.run_command(cmd)
             icon = "" if res["success"] else ""
             out_preview = res["output"]
@@ -399,6 +414,11 @@ class LylaAgent:
                 action_results.append(f"  [Tema UI y System Prompt] Cambiado a: {found.name} ({found.id})")
             else:
                 action_results.append(f"  [Tema] No se encontró el tema '{query}'")
+
+        # 9. CMD: [CMD: /comando argumentos]
+        internal_cmds, reply_text = self._extract_bracket_tags(reply_text, "CMD")
+        for icmd in internal_cmds:
+            self._run_internal_command(icmd, action_results, info_observations)
 
         cleaned = reply_text.strip()
         if action_results:
@@ -438,21 +458,34 @@ class LylaAgent:
         )
         return "\n".join(lines)
 
-    def handle_hud_input(self, user_input: str, voice_enabled: bool = True) -> dict:
-        """
-        Procesa cualquier entrada desde la barra de texto del HUD.
-        Soporta exactamente los mismos comandos del CLI (/model, /status, /comands, /calendar, /alarm, /memory, /sys, /voice, etc.)
-        y mensajes conversacionales normales.
-        """
-        user_input = user_input.strip()
-        if not user_input:
-            return {"text": "", "speak": False, "voice_enabled": voice_enabled}
+    _INTERNAL_COMMAND_ALIASES = {
+        "/comands": "comands", "comands": "comands", "/commands": "comands", "commands": "comands",
+        "/comandos": "comands", "comandos": "comands", "/help": "comands", "help": "comands", "/ayuda": "comands",
+        "/run": "run", "run": "run", "/exec": "run", "exec": "run",
+        "/open": "open", "open": "open", "/abrir": "open", "abrir": "open",
+        "/mkdir": "mkdir", "mkdir": "mkdir",
+        "/stop": "stop", "stop": "stop", "/shh": "stop", "shh": "stop", "/calla": "stop",
+        "/voice": "voice", "voice": "voice",
+        "/status": "status", "status": "status", "/stats": "status", "stats": "status",
+        "/model": "model", "model": "model", "/modelo": "model", "modelo": "model",
+        "/tema": "tema", "tema": "tema", "/theme": "tema", "theme": "tema",
+        "/recordar": "recordar", "recordar": "recordar", "/remember": "recordar", "remember": "recordar",
+        "/olvidar": "olvidar", "olvidar": "olvidar", "/forget": "olvidar", "forget": "olvidar",
+        "/memory": "memory", "memory": "memory",
+        "/calendar": "calendar", "calendar": "calendar", "/agenda": "calendar", "agenda": "calendar",
+        "/alarm": "alarm", "alarm": "alarm", "/alarma": "alarm", "alarma": "alarm",
+        "/sys": "sys", "sys": "sys", "/system": "sys", "system": "sys",
+        "/mobile": "mobile", "mobile": "mobile",
+        "/wallpaper": "wallpaper", "wallpaper": "wallpaper", "/fondo": "wallpaper", "fondo": "wallpaper",
+    }
 
-        parts = user_input.split(maxsplit=1)
-        cmd = parts[0].lower()
-        cmd_arg = parts[1].strip() if len(parts) > 1 else None
+    def _stop_tts_safe(self):
+        if self.tts and getattr(self.tts, "player", None):
+            self.tts.player.stop()
 
-        if cmd in ["/comands", "/commands", "/comandos", "/help", "/ayuda", "comands", "commands", "comandos", "help"]:
+    def _execute_internal_command(self, canon: str, cmd_arg: Optional[str], voice_enabled: bool = True) -> dict:
+        """Ejecuta un comando interno validado (usado tanto por el HUD/CLI como por etiquetas [CMD: ...])."""
+        if canon == "comands":
             txt = (
                 "  COMANDOS DISPONIBLES EN LYLA (HUD & CLI):\n"
                 " • /run | /exec <comando>    : Ejecuta comando en la terminal Arch Linux\n"
@@ -464,7 +497,7 @@ class LylaAgent:
                 " • /alarm | /alarma <t> <m>  : Programa alarma (/alarm 5m Revisar deploy)\n"
                 " • /sys | /system            : Telemetría Arch Linux (CPU, RAM, Disco, Batería)\n"
                 " • /mobile [mensaje]         : Ping al teléfono vía KDE Connect\n"
-                " • /wallpaper | /fondo        : Cambia entre fondos animados (Hanabi) y estáticos\n"
+                " • /wallpaper | /fondo       : Cambia entre fondos animados (Hanabi) y estáticos\n"
                 " • /memory                   : Ver recuerdos guardados en SQLite\n"
                 " • /recordar <hecho>         : Guarda un hecho en memoria episódica\n"
                 " • /olvidar <id o texto>     : Borra recuerdos que coincidan\n"
@@ -472,48 +505,50 @@ class LylaAgent:
                 " • /voice                    : Activa/desactiva respuestas por voz\n"
                 " • /stop | /shh              : Silencia la voz de LYLA inmediatamente"
             )
-            return {"text": txt, "speak": False, "voice_enabled": voice_enabled}
+            return {"text": txt, "voice_enabled": voice_enabled, "is_info": True, "tag": "Comando", "success": True}
 
-        if cmd in ["/run", "/exec", "run", "exec"]:
+        if canon == "run":
             if not cmd_arg:
-                return {"text": "  Uso: /run <comando de bash> (ej. /run ls -la ~/Proyectos)", "speak": False, "voice_enabled": voice_enabled}
+                return {"text": "  Uso: /run <comando de bash> (ej. /run ls -la ~/Proyectos)", "voice_enabled": voice_enabled, "is_info": False, "tag": "Terminal", "success": False}
             res = self.terminal.run_command(cmd_arg)
             icon = "" if res["success"] else ""
-            return {"text": f"{icon}  [Terminal: `{cmd_arg}`]\n{res['output']}", "speak": False, "voice_enabled": voice_enabled}
+            return {"text": f"{icon}  [Terminal: `{cmd_arg}`]\n{res['output']}", "voice_enabled": voice_enabled, "is_info": True, "tag": "Terminal", "success": res["success"]}
 
-        if cmd in ["/open", "open", "/abrir", "abrir"]:
+        if canon == "open":
             if not cmd_arg:
-                return {"text": "  Uso: /open <aplicación> (ej. /open firefox, /open kitty, /open spotify)", "speak": False, "voice_enabled": voice_enabled}
+                return {"text": "  Uso: /open <aplicación> (ej. /open firefox, /open kitty, /open spotify)", "voice_enabled": voice_enabled, "is_info": False, "tag": "App", "success": False}
             res = self.terminal.open_app(cmd_arg)
             icon = "" if res["success"] else ""
-            return {"text": f"{icon}  {res['message']}", "speak": False, "voice_enabled": voice_enabled}
+            return {"text": f"{icon}  {res['message']}", "voice_enabled": voice_enabled, "is_info": False, "tag": "App", "success": res["success"]}
 
-        if cmd in ["/mkdir", "mkdir"]:
+        if canon == "mkdir":
             if not cmd_arg:
-                return {"text": "  Uso: /mkdir <ruta> (ej. /mkdir ~/proyectos-2099)", "speak": False, "voice_enabled": voice_enabled}
+                return {"text": "  Uso: /mkdir <ruta> (ej. /mkdir ~/proyectos-2099)", "voice_enabled": voice_enabled, "is_info": False, "tag": "Directorio", "success": False}
             res = self.terminal.create_directory(cmd_arg)
             icon = "" if res["success"] else ""
-            return {"text": f"{icon}  {res['message']}", "speak": False, "voice_enabled": voice_enabled}
+            return {"text": f"{icon}  {res['message']}", "voice_enabled": voice_enabled, "is_info": False, "tag": "Directorio", "success": res["success"]}
 
-        if cmd in ["/stop", "/shh", "/calla", "stop", "shh"]:
-            self.tts.player.stop()
-            return {"text": "  Voz de LYLA silenciada.", "speak": False, "voice_enabled": voice_enabled}
+        if canon == "stop":
+            self._stop_tts_safe()
+            return {"text": "  Voz de LYLA silenciada.", "voice_enabled": voice_enabled, "is_info": False, "tag": "Comando", "success": True}
 
-        if cmd == "/voice":
+        if canon == "voice":
             voice_enabled = not voice_enabled
             state_str = "ACTIVADA " if voice_enabled else "DESACTIVADA "
             if not voice_enabled:
-                self.tts.player.stop()
-            return {"text": f"Voz de LYLA: {state_str}", "speak": False, "voice_enabled": voice_enabled}
+                self._stop_tts_safe()
+            return {"text": f"Voz de LYLA: {state_str}", "voice_enabled": voice_enabled, "is_info": False, "tag": "Comando", "success": True}
 
-        if cmd in ["/status", "/stats", "status", "stats"]:
-            return {"text": self.format_models_status_text(), "speak": False, "voice_enabled": voice_enabled}
+        if canon == "status":
+            return {"text": self.format_models_status_text(), "voice_enabled": voice_enabled, "is_info": True, "tag": "Sistema", "success": True}
 
-        if cmd in ["/model", "/modelo", "model", "modelo"]:
+        if canon == "model":
+            ok = True
             try:
                 new_prov, new_mod = self.router.switch_model(cmd_arg)
                 header = f"  Modelo cambiado a: {new_prov} ({new_mod})\n\n"
             except ValueError as err:
+                ok = False
                 header = f"  {err}\n\n"
             active_prov, active_mod = self.router.get_active_model()
             lines = [header + "󰯊  Modelos Disponibles:"]
@@ -522,25 +557,25 @@ class LylaAgent:
                 mark = "●" if is_act else " "
                 tag = " (ACTIVO)" if is_act else ""
                 lines.append(f"  {mark} [{idx}] {opt['provider']} → {opt['model']}{tag}")
-            return {"text": "\n".join(lines), "speak": False, "voice_enabled": voice_enabled}
+            return {"text": "\n".join(lines), "voice_enabled": voice_enabled, "is_info": False, "tag": "Modelo", "success": ok}
 
-        if cmd in ["/tema", "/theme", "tema", "theme"]:
+        if canon == "tema":
             if not cmd_arg:
                 lines = ["Temas de LYLA:"]
                 for t in self.themes.list_themes():
                     mark = "●" if t.id == self.themes.active_id else " "
                     lines.append(f"  {mark} [{t.id}] {t.name}")
                 lines.append("\nUsa: /tema <id o nombre> (ej. /tema miles)")
-                return {"text": "\n".join(lines), "speak": False, "voice_enabled": voice_enabled}
+                return {"text": "\n".join(lines), "voice_enabled": voice_enabled, "is_info": True, "tag": "Tema", "success": True}
             theme = self.themes.find(cmd_arg)
             if theme is None:
-                return {"text": f"No encontré el tema '{cmd_arg}'. Usa /tema para ver la lista.", "speak": False, "voice_enabled": voice_enabled}
+                return {"text": f"No encontré el tema '{cmd_arg}'. Usa /tema para ver la lista.", "voice_enabled": voice_enabled, "is_info": False, "tag": "Tema", "success": False}
             self.set_theme(theme.id)
-            return {"text": f"Tema cambiado a: {theme.name} ({theme.id})", "speak": False, "voice_enabled": voice_enabled}
+            return {"text": f"Tema cambiado a: {theme.name} ({theme.id})", "voice_enabled": voice_enabled, "is_info": False, "tag": "Tema", "success": True}
 
-        if cmd in ["/recordar", "/remember", "recordar", "remember"]:
+        if canon == "recordar":
             if not cmd_arg:
-                return {"text": "󰍛  Uso: /recordar <hecho> (ej. /recordar mi café favorito es el americano)", "speak": False, "voice_enabled": voice_enabled}
+                return {"text": "󰍛  Uso: /recordar <hecho> (ej. /recordar mi café favorito es el americano)", "voice_enabled": voice_enabled, "is_info": False, "tag": "Memoria", "success": False}
             mem_id = self.memory.consolidate_memory(
                 category="fact",
                 summary=cmd_arg,
@@ -548,11 +583,11 @@ class LylaAgent:
                 tags="recuerdo",
                 importance=4,
             )
-            return {"text": f"󰍛  Guardado en memoria episódica (#{mem_id}): '{cmd_arg}'", "speak": False, "voice_enabled": voice_enabled}
+            return {"text": f"󰍛  Guardado en memoria episódica (#{mem_id}): '{cmd_arg}'", "voice_enabled": voice_enabled, "is_info": False, "tag": "Memoria", "success": True}
 
-        if cmd in ["/olvidar", "/forget", "olvidar", "forget"]:
+        if canon == "olvidar":
             if not cmd_arg:
-                return {"text": "󰍛  Uso: /olvidar <id o texto> (ej. /olvidar 12 o /olvidar café)", "speak": False, "voice_enabled": voice_enabled}
+                return {"text": "󰍛  Uso: /olvidar <id o texto> (ej. /olvidar 12 o /olvidar café)", "voice_enabled": voice_enabled, "is_info": False, "tag": "Memoria", "success": False}
             deleted = []
             if cmd_arg.strip().isdigit():
                 if self.memory.episodic.delete_memory(int(cmd_arg.strip())):
@@ -560,20 +595,20 @@ class LylaAgent:
             else:
                 deleted = self.memory.episodic.delete_by_query(cmd_arg, limit=5)
             if not deleted:
-                return {"text": f"󰍛  No encontré recuerdos con '{cmd_arg}' para olvidar.", "speak": False, "voice_enabled": voice_enabled}
-            return {"text": f"󰍛  Olvidado(s) {len(deleted)} recuerdo(s): #{', #'.join(str(d) for d in deleted)}", "speak": False, "voice_enabled": voice_enabled}
+                return {"text": f"󰍛  No encontré recuerdos con '{cmd_arg}' para olvidar.", "voice_enabled": voice_enabled, "is_info": False, "tag": "Memoria", "success": False}
+            return {"text": f"󰍛  Olvidado(s) {len(deleted)} recuerdo(s): #{', #'.join(str(d) for d in deleted)}", "voice_enabled": voice_enabled, "is_info": False, "tag": "Memoria", "success": True}
 
-        if cmd == "/memory":
+        if canon == "memory":
             memories = self.memory.episodic.get_recent_memories(limit=8)
             if not memories:
-                return {"text": "󰍛  Sin recuerdos en SQLite aún. Dile: 'Recuerda que...'", "speak": False, "voice_enabled": voice_enabled}
+                return {"text": "󰍛  Sin recuerdos en SQLite aún. Dile: 'Recuerda que...'", "voice_enabled": voice_enabled, "is_info": True, "tag": "Memoria", "success": True}
             lines = ["󰍛  Recuerdos en Memoria Episódica (SQLite):"]
             for m in memories:
                 lines.append(f" • [{m['created_at'][:16]}] [{m['category'].upper()}] {m['summary']}")
-            return {"text": "\n".join(lines), "speak": False, "voice_enabled": voice_enabled}
+            return {"text": "\n".join(lines), "voice_enabled": voice_enabled, "is_info": True, "tag": "Memoria", "success": True}
 
-        if cmd in ["/calendar", "/agenda", "calendar", "agenda"]:
-            if not cmd_arg:
+        if canon == "calendar":
+            if not cmd_arg or cmd_arg.strip().lower() in ("list", "lista", "ver"):
                 events = self.calendar.list_upcoming_events(limit=8)
                 lines = [f"  Próximos Eventos ({self.calendar.get_status_label()}):"]
                 if not events:
@@ -581,37 +616,37 @@ class LylaAgent:
                 else:
                     for ev in events:
                         lines.append(f" • [{ev['start_time']}] {ev['title']} (ID: {ev['id']}, {ev['source']})")
-                return {"text": "\n".join(lines), "speak": False, "voice_enabled": voice_enabled}
+                return {"text": "\n".join(lines), "voice_enabled": voice_enabled, "is_info": True, "tag": "Calendario", "success": True}
             elif cmd_arg.lower().startswith("add "):
                 raw_ev = cmd_arg[4:].strip()
                 title_p, time_p = raw_ev.split("|", 1) if "|" in raw_ev else (raw_ev, "Hoy")
                 ev = self.calendar.add_event(title_p.strip(), time_p.strip())
-                return {"text": f"  Evento agendado: '{ev['title']}' → {ev['start_time']} ({ev['source']})", "speak": False, "voice_enabled": voice_enabled}
+                return {"text": f"  Evento agendado: '{ev['title']}' → {ev['start_time']} ({ev['source']})", "voice_enabled": voice_enabled, "is_info": False, "tag": "Calendario", "success": True}
             elif cmd_arg.lower().startswith(("del ", "delete ", "rm ")):
                 ev_id = cmd_arg.split(maxsplit=1)[1].strip()
                 ok = self.calendar.delete_event(ev_id)
-                return {"text": f"  Evento #{ev_id} eliminado." if ok else f"  No se encontró evento #{ev_id}.", "speak": False, "voice_enabled": voice_enabled}
+                return {"text": f"  Evento #{ev_id} eliminado." if ok else f"  No se encontró evento #{ev_id}.", "voice_enabled": voice_enabled, "is_info": False, "tag": "Calendario", "success": ok}
+            return {"text": "  Uso: /calendar | /calendar add Título | YYYY-MM-DD HH:MM | /calendar del ID", "voice_enabled": voice_enabled, "is_info": False, "tag": "Calendario", "success": False}
 
-        if cmd in ["/alarm", "/alarma", "alarm", "alarma"]:
-            if not cmd_arg:
+        if canon == "alarm":
+            if not cmd_arg or cmd_arg.strip().lower() in ("list", "lista", "ver"):
                 alarms = self.system.list_active_alarms()
                 if not alarms:
-                    return {"text": "  Sin alarmas activas. Usa '/alarm 5m Revisar deploy' o '/alarm 18:30 Junta'", "speak": False, "voice_enabled": voice_enabled}
+                    return {"text": "  Sin alarmas activas. Usa '/alarm 5m Revisar deploy' o '/alarm 18:30 Junta'", "voice_enabled": voice_enabled, "is_info": True, "tag": "Alarma", "success": True}
                 lines = ["  Alarmas Activas:"]
                 for al in alarms:
                     lines.append(f" • [#{al['id']}] {al['target_time']} → {al['message']}")
-                return {"text": "\n".join(lines), "speak": False, "voice_enabled": voice_enabled}
-            else:
-                p_al = cmd_arg.split(maxsplit=1)
-                t_spec = p_al[0]
-                msg_al = p_al[1] if len(p_al) > 1 else "Alarma LYLA 2099"
-                try:
-                    al = self.system.add_alarm(t_spec, msg_al)
-                    return {"text": f"  Alarma #{al['id']} programada para las {al['target_time']}: '{al['message']}'", "speak": False, "voice_enabled": voice_enabled}
-                except ValueError as err:
-                    return {"text": f"  {err}", "speak": False, "voice_enabled": voice_enabled}
+                return {"text": "\n".join(lines), "voice_enabled": voice_enabled, "is_info": True, "tag": "Alarma", "success": True}
+            p_al = cmd_arg.split(maxsplit=1)
+            t_spec = p_al[0]
+            msg_al = p_al[1] if len(p_al) > 1 else "Alarma LYLA 2099"
+            try:
+                al = self.system.add_alarm(t_spec, msg_al)
+                return {"text": f"  Alarma #{al['id']} programada para las {al['target_time']}: '{al['message']}'", "voice_enabled": voice_enabled, "is_info": False, "tag": "Alarma", "success": True}
+            except ValueError as err:
+                return {"text": f"  {err}", "voice_enabled": voice_enabled, "is_info": False, "tag": "Alarma", "success": False}
 
-        if cmd in ["/sys", "/system", "sys", "system"]:
+        if canon == "sys":
             st = self.system.get_system_status()
             txt = (
                 "󰣇  TELEMETRÍA ARCH LINUX (2099):\n"
@@ -621,24 +656,73 @@ class LylaAgent:
                 f" •   Batería  : {st['battery']}\n"
                 f" •   En línea : {st['uptime']}"
             )
-            return {"text": txt, "speak": False, "voice_enabled": voice_enabled}
+            return {"text": txt, "voice_enabled": voice_enabled, "is_info": True, "tag": "Sistema", "success": True}
 
-        if cmd in ["/mobile", "mobile"]:
+        if canon == "mobile":
             res_mob = self.system.ping_mobile(cmd_arg or "Ping desde LYLA 2099 HUD")
-            return {"text": f"  {res_mob}", "speak": False, "voice_enabled": voice_enabled}
+            ok = not ("error" in res_mob.lower() or "no encontrado" in res_mob.lower())
+            return {"text": f"  {res_mob}", "voice_enabled": voice_enabled, "is_info": False, "tag": "Móvil", "success": ok}
 
-        if cmd in ["/wallpaper", "/fondo", "wallpaper", "fondo"]:
-            res_wall = self.system.cycle_wallpaper()
-            return {"text": res_wall["message"], "speak": False, "voice_enabled": voice_enabled}
+        if canon == "wallpaper":
+            res_wall = self.system.cycle_wallpaper(target_filter=cmd_arg)
+            ok = bool(res_wall.get("success", True))
+            return {"text": res_wall["message"], "voice_enabled": voice_enabled, "is_info": False, "tag": "Fondo", "success": ok}
+
+        return {"text": f"Comando no implementado: {canon}", "voice_enabled": voice_enabled, "is_info": False, "tag": "Comando", "success": False}
+
+    def _run_internal_command(self, raw_cmd: str, action_results: list, info_observations: list):
+        """Ejecuta una invocación [CMD: /comando args] dentro de _execute_system_actions."""
+        raw_clean = raw_cmd.strip()
+        if not raw_clean:
+            return
+        parts = raw_clean.split(maxsplit=1)
+        tok = parts[0].lower()
+        cmd_arg = parts[1].strip() if len(parts) > 1 else None
+        canon = self._INTERNAL_COMMAND_ALIASES.get(tok) or self._INTERNAL_COMMAND_ALIASES.get(f"/{tok}")
+        if canon is None:
+            action_results.append(f"  [Comando] Comando interno desconocido: '{parts[0]}'")
+            return
+
+        current_voice = getattr(self, "_voice_enabled", True)
+        res = self._execute_internal_command(canon, cmd_arg, voice_enabled=current_voice)
+        self._voice_enabled = res["voice_enabled"]
+        icon = "" if res["success"] else ""
+        if res["tag"] == "Terminal" and "[Terminal:" in res["text"]:
+            action_results.append(res["text"])
+        else:
+            action_results.append(f"{icon}  [{res['tag']}] {res['text']}")
+        if res["is_info"]:
+            info_observations.append(f"[Resultado de {raw_clean}]\n{res['text']}")
+
+    def handle_hud_input(self, user_input: str, voice_enabled: bool = True) -> dict:
+        """
+        Procesa cualquier entrada desde la barra de texto del HUD.
+        Soporta exactamente los mismos comandos del CLI (/model, /status, /comands, /calendar, /alarm, /memory, /sys, /voice, etc.)
+        y mensajes conversacionales normales.
+        """
+        self._voice_enabled = voice_enabled
+        user_input = user_input.strip()
+        if not user_input:
+            return {"text": "", "speak": False, "voice_enabled": voice_enabled}
+
+        parts = user_input.split(maxsplit=1)
+        cmd = parts[0].lower()
+        cmd_arg = parts[1].strip() if len(parts) > 1 else None
+        canon = self._INTERNAL_COMMAND_ALIASES.get(cmd)
+        if canon and (cmd.startswith("/") or canon not in {"voice", "memory"}):
+            res = self._execute_internal_command(canon, cmd_arg, voice_enabled=voice_enabled)
+            self._voice_enabled = res["voice_enabled"]
+            return {"text": res["text"], "speak": False, "voice_enabled": res["voice_enabled"]}
 
         # Mensaje normal de conversación con LYLA
         reply = self.process_message(user_input, voice_reply=False)
+        effective_voice = getattr(self, "_voice_enabled", voice_enabled)
         prov, mod = self.router.get_active_model()
         return {
             "text": f"LYLA [{prov}:{mod}] > {reply}",
             "raw_reply": reply,
-            "speak": voice_enabled,
-            "voice_enabled": voice_enabled,
+            "speak": effective_voice,
+            "voice_enabled": effective_voice,
         }
 
     def set_theme(self, theme_id: str):

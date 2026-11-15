@@ -22,6 +22,8 @@ class SystemTools:
         # Último fondo aplicado (-1 = ninguno todavía). cycle_wallpaper lo usa
         # cuando el llamador no pasa un índice, para que el ciclo avance.
         self._wallpaper_index = -1
+        # Evita desactivar Hanabi antes de que termine su startup-delay (1000 ms)
+        self._last_hanabi_enable_ts: Optional[float] = None
 
     # -------------------------------------------------------------------------
     # Telemetría de Sistema (Arch Linux)
@@ -239,16 +241,26 @@ class SystemTools:
 
         return videos + images
 
-    def cycle_wallpaper(self, current_index: Optional[int] = None) -> Dict[str, str]:
+    @staticmethod
+    def _kill_hanabi_renderer():
+        """Termina procesos renderer.js huérfanos de Hanabi (lanzados con 'gjs -m')."""
+        if shutil.which("pkill"):
+            try:
+                subprocess.run(
+                    ["pkill", "-f", r"hanabi-extension.*renderer/renderer\.js"],
+                    capture_output=True,
+                    timeout=2,
+                )
+            except Exception:
+                pass
+
+    def cycle_wallpaper(self, current_index: Optional[int] = None, target_filter: Optional[str] = None) -> Dict[str, str]:
         """
         Cambia el fondo de pantalla de forma inteligente:
         - Si el objetivo es un vídeo (.mp4/.webm): configura la extensión Hanabi y la activa.
         - Si el objetivo es una imagen (.jpg/.png): desactiva Hanabi y aplica el fondo nativo de GNOME Shell.
-
-        Si no se pasa current_index, se usa el último fondo aplicado por esta
-        instancia (para que el ciclo avance). Antes el valor por defecto era 0,
-        así que cada llamada sin argumento ponía siempre el mismo fondo (#1)
-        y parecía que la tecla W no hacía nada (bug del HUD táctico).
+        - Si `target_filter` se pasa (ej. 'animado'/'video', 'estatico'/'imagen', o parte del nombre),
+          elige el siguiente fondo que coincida.
         """
         wallpapers = self.get_available_wallpapers()
         if not wallpapers:
@@ -260,45 +272,100 @@ class SystemTools:
 
         if current_index is None:
             current_index = self._wallpaper_index
+
         next_idx = (current_index + 1) % len(wallpapers)
+        if target_filter:
+            flt = target_filter.strip().lower()
+            want_type = None
+            if flt in ("animado", "animados", "video", "vídeo", "videos", "live", "hanabi"):
+                want_type = "video"
+            elif flt in ("estatico", "estático", "estaticos", "imagen", "imagenes", "imágenes", "foto", "static"):
+                want_type = "image"
+
+            for offset in range(1, len(wallpapers) + 1):
+                cand_idx = (current_index + offset) % len(wallpapers)
+                cand = wallpapers[cand_idx]
+                if want_type and cand["type"] == want_type:
+                    next_idx = cand_idx
+                    break
+                if not want_type and flt in cand["name"].lower():
+                    next_idx = cand_idx
+                    break
+
         target = wallpapers[next_idx]
         self._wallpaper_index = next_idx
 
         has_gsettings = bool(shutil.which("gsettings"))
         has_gnome_ext = bool(shutil.which("gnome-extensions"))
+        hanabi_uuid = "hanabi-extension@jeffshee.github.io"
+        already_enabled = False
+        if has_gsettings:
+            try:
+                chk = subprocess.run(
+                    ["gsettings", "get", "org.gnome.shell", "enabled-extensions"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                already_enabled = hanabi_uuid in (chk.stdout or "")
+            except Exception:
+                pass
 
         if target["type"] == "video":
             # 1. Fondo Animado vía Hanabi Extension
+            if not already_enabled:
+                self._kill_hanabi_renderer()
             if has_gsettings:
                 try:
-                    subprocess.Popen([
-                        "gsettings", "set", "io.github.jeffshee.hanabi-extension", "video-path", target["path"]
-                    ])
+                    subprocess.run(
+                        ["gsettings", "set", "io.github.jeffshee.hanabi-extension", "video-path", target["path"]],
+                        capture_output=True,
+                        timeout=3,
+                    )
                 except Exception:
                     pass
-            if has_gnome_ext:
+            if has_gnome_ext and not already_enabled:
                 try:
-                    subprocess.Popen([
-                        "gnome-extensions", "enable", "hanabi-extension@jeffshee.github.io"
-                    ])
+                    subprocess.run(
+                        ["gnome-extensions", "enable", hanabi_uuid],
+                        capture_output=True,
+                        timeout=3,
+                    )
+                    self._last_hanabi_enable_ts = time.monotonic()
                 except Exception:
                     pass
             desc = f"󰕧  Fondo animado (Hanabi): {target['name']}"
         else:
             # 2. Fondo Estático vía GNOME Background
+            if self._last_hanabi_enable_ts is not None:
+                remaining = 1.3 - (time.monotonic() - self._last_hanabi_enable_ts)
+                if remaining > 0:
+                    time.sleep(remaining)
+                self._last_hanabi_enable_ts = None
             if has_gnome_ext:
                 try:
-                    # Desactivar temporalmente Hanabi para que no tape la imagen estática
-                    subprocess.Popen([
-                        "gnome-extensions", "disable", "hanabi-extension@jeffshee.github.io"
-                    ])
+                    subprocess.run(
+                        ["gnome-extensions", "disable", hanabi_uuid],
+                        capture_output=True,
+                        timeout=3,
+                    )
                 except Exception:
                     pass
+            # Hanabi lanza gjs con '-m' y a veces deja renderer.js vivo tapando el fondo estático
+            self._kill_hanabi_renderer()
             if has_gsettings:
-                uri = f"file://{target['path']}"
+                uri = Path(target["path"]).as_uri()
                 try:
-                    subprocess.Popen(["gsettings", "set", "org.gnome.desktop.background", "picture-uri", uri])
-                    subprocess.Popen(["gsettings", "set", "org.gnome.desktop.background", "picture-uri-dark", uri])
+                    subprocess.run(
+                        ["gsettings", "set", "org.gnome.desktop.background", "picture-uri", uri],
+                        capture_output=True,
+                        timeout=3,
+                    )
+                    subprocess.run(
+                        ["gsettings", "set", "org.gnome.desktop.background", "picture-uri-dark", uri],
+                        capture_output=True,
+                        timeout=3,
+                    )
                 except Exception:
                     pass
             desc = f"󰋩  Fondo estático: {target['name']}"

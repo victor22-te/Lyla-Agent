@@ -22,7 +22,7 @@ Todos los comandos cuentan con **autocompletado mediante la tecla `Tab`** en la 
 | `/alarm [tiempo] [msg]` | `/alarma`, `alarm`, `alarma` | Lista alarmas activas o programa una alarma con notificación de escritorio + voz (ej. `/alarm 5m Revisar deploy` o `/alarm 18:30 Llamada`). |
 | `/sys` | `/system`, `sys`, `system` | Muestra la telemetría en tiempo real de Arch Linux (CPU, RAM, Disco, Batería, Uptime). |
 | `/mobile [mensaje]` | `mobile` | Envía un ping o alerta a tu teléfono móvil vinculado mediante KDE Connect. |
-| `/wallpaper` | `/fondo`, `wallpaper`, `fondo` | Cambia el fondo de pantalla de forma inteligente interactuando con la extensión Hanabi (fondos animados de vídeo) y fondos nativos de imagen estáticos de GNOME. |
+| `/wallpaper [filtro]` | `/fondo`, `wallpaper`, `fondo` | Cambia el fondo de pantalla interactuando con Hanabi (fondos animados de vídeo) y fondos estáticos de GNOME. Acepta filtro opcional (`animado`, `estatico` o nombre). |
 | `/hud` | `hud` | Abre el Widget Holográfico de Escritorio (GTK4 + Cairo) con chat, micrófono y botón de Status de Modelos. |
 | `/voice` | — | Activa o desactiva la síntesis de voz en la nube (Edge-TTS) para las respuestas de LYLA. |
 | `/listen` | — | Inicia la grabación de voz por micrófono con PipeWire (`pw-record`), la transcribe en la nube (Groq Whisper / Gemini) y envía el mensaje a LYLA. |
@@ -46,6 +46,7 @@ Todos los comandos cuentan con **autocompletado mediante la tecla `Tab`** en la 
   - **Abrir aplicaciones**: E.g. *"Lyla, ábreme Firefox y Kitty"*.
   - **Escribir/editar código**: E.g. *"Lyla, crea un script en Python que..."*.
   - **Ejecutar comandos en la terminal**: E.g. *"Lyla, fíjate cuántos archivos hay en ~/Proyectos"*.
+  - **Ejecutar comandos internos en lenguaje natural (`[CMD: /...]`)**: Puedes pedirle por texto o voz que ejecute cualquiera de sus comandos internos sin escribir `/` (ej. *"cambia el fondo de pantalla"*, *"pon un fondo animado"*, *"dime el estado de los modelos"*, *"cámbiate a groq"*, *"manda un ping a mi teléfono"*, *"muestra la telemetría del sistema"*).
 - **Memoria Episódica Automática (`Recuerda que...`):**
   Al incluir frases como *"recuerda que..."*, *"anota que..."* o *"no olvides que..."* en cualquier mensaje, LYLA extrae el hecho automáticamente y lo guarda de forma persistente en SQLite (`lyla_memory.db`).
 - **Router Multi-Proveedor con Fallback Instantáneo:**
