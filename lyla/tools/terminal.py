@@ -1,10 +1,13 @@
+import html as _html
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import urllib.parse
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 
 
 class TerminalTools:
@@ -236,3 +239,181 @@ class TerminalTools:
                 "content": "",
                 "message": f"Error leyendo '{path_str}': {e}",
             }
+
+    # -------------------------------------------------------------------------
+    # Búsqueda Web y Noticias en Internet (sin bash quoting frágil)
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _clean_html(raw: str) -> str:
+        text = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", raw, flags=re.IGNORECASE)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = _html.unescape(text)
+        return re.sub(r"\s+", " ", text).strip()
+
+    def _search_google_news(self, query: str, max_results: int = 7) -> List[Dict[str, str]]:
+        import requests
+
+        q_low = query.lower()
+        generic_mx = any(w in q_low for w in ("mexico", "méxico")) and any(
+            w in q_low for w in ("noticia", "titular", "hoy", "news")
+        )
+        # Si piden noticias generales de México hoy, usar portada MX; si no, buscar término.
+        stripped_words = [
+            w for w in re.findall(r"[a-zA-ZáéíóúñÁÉÍÓÚÑ0-9]+", q_low)
+            if w not in {"noticias", "noticia", "de", "en", "hoy", "mexico", "méxico", "del", "dia", "día", "principales", "titulares", "busca", "internet"}
+        ]
+        if generic_mx and not stripped_words:
+            url = "https://news.google.com/rss?hl=es-419&gl=MX&ceid=MX:es-419"
+        else:
+            q_enc = urllib.parse.quote_plus(query)
+            url = f"https://news.google.com/rss/search?q={q_enc}&hl=es-419&gl=MX&ceid=MX:es-419"
+
+        resp = requests.get(
+            url,
+            timeout=10,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) LYLA/1.0"},
+        )
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+        items: List[Dict[str, str]] = []
+        for item in root.findall(".//item")[:max_results]:
+            title = (item.findtext("title") or "").strip()
+            pub_date = (item.findtext("pubDate") or "").strip()
+            source = (item.findtext("source") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            if title:
+                items.append({
+                    "title": title,
+                    "source": source,
+                    "pub_date": pub_date,
+                    "link": link,
+                })
+        return items
+
+    def _search_duckduckgo(self, query: str, max_results: int = 6) -> List[Dict[str, str]]:
+        import requests
+
+        headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"}
+        resp = requests.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": query, "kl": "mx-es"},
+            timeout=10,
+            headers=headers,
+        )
+        resp.raise_for_status()
+        body = resp.text
+
+        titles = re.findall(r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*>([\s\S]*?)</a>', body)
+        snippets = re.findall(r'<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</a>|<div[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</div>', body)
+
+        items: List[Dict[str, str]] = []
+        for idx, raw_t in enumerate(titles[:max_results]):
+            title = self._clean_html(raw_t)
+            snip = ""
+            if idx < len(snippets):
+                s_pair = snippets[idx]
+                snip = self._clean_html(s_pair[0] or s_pair[1] or "")
+            if title:
+                items.append({"title": title, "snippet": snip})
+        return items
+
+    def web_search(self, query: str, max_results: int = 7) -> Dict[str, Any]:
+        """Busca información o noticias recientes en internet de forma fiable."""
+        q = (query or "").strip()
+        if not q:
+            return {"success": False, "output": "Consulta web vacía."}
+
+        q_low = q.lower()
+        is_news = any(w in q_low for w in ("noticia", "noticias", "titular", "titulares", "news", "hoy", "última hora"))
+        errors: List[str] = []
+
+        if is_news:
+            try:
+                news_items = self._search_google_news(q, max_results=max_results)
+                if news_items:
+                    lines = [
+                        f"- {it['title']}" + (f" ({it['source']})" if it["source"] else "")
+                        for it in news_items
+                    ]
+                    return {
+                        "success": True,
+                        "query": q,
+                        "results": news_items,
+                        "output": "\n".join(lines),
+                    }
+            except Exception as e:
+                errors.append(f"Google News RSS: {e}")
+
+        try:
+            ddg_items = self._search_duckduckgo(q, max_results=max_results)
+            if ddg_items:
+                lines = [
+                    f"- {it['title']}" + (f": {it['snippet']}" if it.get("snippet") else "")
+                    for it in ddg_items
+                ]
+                return {
+                    "success": True,
+                    "query": q,
+                    "results": ddg_items,
+                    "output": "\n".join(lines),
+                }
+        except Exception as e:
+            errors.append(f"DuckDuckGo: {e}")
+
+        if not is_news:
+            try:
+                news_items = self._search_google_news(q, max_results=max_results)
+                if news_items:
+                    lines = [
+                        f"- {it['title']}" + (f" ({it['source']})" if it["source"] else "")
+                        for it in news_items
+                    ]
+                    return {
+                        "success": True,
+                        "query": q,
+                        "results": news_items,
+                        "output": "\n".join(lines),
+                    }
+            except Exception as e:
+                errors.append(f"Google News RSS: {e}")
+
+        err_msg = "; ".join(errors) if errors else "Sin resultados encontrados."
+        return {
+            "success": False,
+            "query": q,
+            "results": [],
+            "output": f"No se pudo obtener resultados de internet ({err_msg}).",
+        }
+
+    def fetch_url(self, url: str, max_chars: int = 3500) -> Dict[str, Any]:
+        """Descarga una página o feed RSS/texto y extrae su contenido legible."""
+        import requests
+
+        target = (url or "").strip()
+        if not target.startswith(("http://", "https://")):
+            return {"success": False, "output": f"URL inválida: {target}"}
+        try:
+            resp = requests.get(
+                target,
+                timeout=10,
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) LYLA/1.0"},
+            )
+            resp.raise_for_status()
+            ctype = (resp.headers.get("content-type") or "").lower()
+            text = resp.text
+            if "xml" in ctype or target.endswith(".rss") or "<rss" in text[:400].lower():
+                try:
+                    root = ET.fromstring(text)
+                    titles = [
+                        f"- {(item.findtext('title') or '').strip()}"
+                        for item in root.findall(".//item")[:10]
+                        if (item.findtext("title") or "").strip()
+                    ]
+                    if titles:
+                        return {"success": True, "url": target, "output": "\n".join(titles)}
+                except Exception:
+                    pass
+            cleaned = self._clean_html(text)[:max_chars]
+            return {"success": True, "url": target, "output": cleaned or "(Página sin texto legible)"}
+        except Exception as e:
+            return {"success": False, "url": target, "output": f"Error leyendo URL '{target}': {e}"}

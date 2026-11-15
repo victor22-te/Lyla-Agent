@@ -215,6 +215,63 @@ class ThemePromptTests(unittest.TestCase):
         self.assertFalse(out.startswith("\n"))
         self.assertTrue((fake_user_home / "Escritorio" / "clasificación" / "app.py").exists())
 
+    def test_format_speech_text_omits_tech_logs_and_slashes(self):
+        sample = (
+            "Listo, he procesado la creación del directorio `~/Escritorio/clasificación` "
+            "y el archivo `dogcat_classifier.py`.\n\n"
+            "    [Directorio] Directorio creado o ya existente: /home/spider-man/Escritorio/clasificación\n"
+            "    [Código] Archivo guardado en /home/spider-man/Escritorio/clasificación/dogcat_classifier.py (127 líneas)."
+        )
+        spoken = LylaAgent.format_speech_text(sample)
+        self.assertNotIn("/", spoken)
+        self.assertNotIn("Directorio", spoken)
+        self.assertNotIn("127 líneas", spoken)
+        self.assertIn("Escritorio, clasificación", spoken)
+        self.assertIn("dogcat classifier.py", spoken)
+
+        # Solo etiquetas técnicas -> fallback corto
+        only_logs = "  [Código] Archivo guardado en /home/spider-man/Escritorio/a.py (10 líneas)."
+        self.assertEqual(LylaAgent.format_speech_text(only_logs), "Listo, acción completada.")
+
+    def test_extract_bracket_tags_handles_nested_brackets_in_exec(self):
+        raw = (
+            "Consultando titulares.\n\n"
+            '[EXEC: curl -s "https://news.google.com/rss?hl=es-419&gl=MX&ceid=MX:es-419" '
+            '| python3 -c "import sys, xml.etree.ElementTree as ET; root = ET.fromstring(sys.stdin.read()); '
+            "print('\\n'.join(f'• {i.find(\\\"title\\\").text}' for i in root.findall('.//item')[:7]))\"]"
+        )
+        cmds, cleaned = LylaAgent._extract_bracket_tags(raw, "EXEC")
+        self.assertEqual(len(cmds), 1)
+        self.assertIn("[:7]))", cmds[0])
+        self.assertEqual(cleaned.strip(), "Consultando titulares.")
+
+    def test_web_search_synthesizes_answer_for_user(self):
+        agent = self._make_agent()
+        calls = []
+
+        def fake_generate(system_prompt, history, user_message):
+            calls.append(user_message)
+            if len(calls) == 1:
+                return "Consultando noticias... [WEB_SEARCH: noticias de México hoy]", "mock"
+            return "Hoy en México destacan estas noticias: titular uno y titular dos.", "mock"
+
+        agent.router.generate = fake_generate
+        with (
+            patch("pathlib.Path.home", return_value=self.fake_home),
+            patch("lyla.core.themes.apply_desktop_theme"),
+            patch.object(
+                agent.terminal,
+                "web_search",
+                return_value={"success": True, "output": "- Titular uno (El Universal)\n- Titular dos (Reforma)"},
+            ) as mock_ws,
+        ):
+            reply = agent.process_message("Dime las noticias de México hoy. Busca en internet.")
+
+        mock_ws.assert_called_once_with("noticias de México hoy")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Titular uno", calls[1])
+        self.assertEqual(reply, "Hoy en México destacan estas noticias: titular uno y titular dos.")
+
 
 if __name__ == "__main__":
     unittest.main()

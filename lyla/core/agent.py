@@ -109,8 +109,11 @@ class LylaAgent:
             " • Escribir o editar archivos de código o scripts: `[WRITE_FILE: /ruta/archivo.py <<EOF\ncontenido\nEOF]`\n"
             " • Leer archivos existentes: `[READ_FILE: /ruta/archivo]`\n"
             " • Ejecutar comandos en la terminal de Linux (inspeccionar archivos, git, paquetes, etc.): `[EXEC: comando_bash]`\n"
+            " • Buscar noticias o información actual en internet (ÚSALA SIEMPRE para buscar en internet/noticias en lugar de curl): `[WEB_SEARCH: consulta]`\n"
+            " • Leer el contenido de una página o feed RSS específico: `[FETCH_URL: https://...]`\n"
             " • Cambiar tu tema UI y personalidad (SOLO si Víctor lo pide explícitamente): `[THEME_SET: id_o_nombre]`\n"
-            "Siempre responde de forma conversacional con la personalidad del modo UI activo y añade las etiquetas necesarias para ejecutar las acciones en el sistema."
+            "Siempre responde de forma conversacional con la personalidad del modo UI activo y añade las etiquetas necesarias para ejecutar las acciones en el sistema. "
+            "Cuando confirmes creación de archivos o carpetas, menciona solo el nombre y la ubicación en lenguaje natural (ej. 'en Escritorio, dentro de clasificación'), sin escribir rutas largas con barras."
         )
 
     def build_system_prompt(self, user_text: str = "") -> str:
@@ -146,8 +149,26 @@ class LylaAgent:
         # Detectar si LYLA emitió una etiqueta [CALENDAR_ADD: titulo | fecha_hora]
         reply_text = self._handle_calendar_tags(reply_text)
 
-        # Detectar y ejecutar acciones de terminal, archivos y aplicaciones
-        reply_text = self._handle_system_actions(reply_text)
+        # Detectar y ejecutar acciones de terminal, archivos, búsqueda web y aplicaciones
+        reply_text, info_observations = self._execute_system_actions(reply_text)
+
+        # Si se ejecutaron herramientas de consulta (búsqueda web, lectura de archivo o terminal),
+        # dar una vuelta de síntesis para que LYLA responda con los datos reales.
+        if info_observations:
+            obs_block = "\n\n".join(info_observations)
+            synth_msg = (
+                f"Petición original de Víctor: {user_text}\n\n"
+                f"Resultados reales obtenidos de tus herramientas:\n{obs_block}\n\n"
+                "Responde ahora directamente a Víctor usando estos datos reales con la personalidad de tu modo UI activo, "
+                "en lenguaje natural claro para leer y escuchar por voz (no repitas rutas con barras, URLs ni etiquetas de herramientas)."
+            )
+            synth_reply, _ = self.router.generate(
+                system_prompt=system_prompt,
+                history=history,
+                user_message=synth_msg,
+            )
+            if synth_reply and synth_reply.strip():
+                reply_text = synth_reply.strip()
 
         # Evaluar proactividad ("Oye Víctor...")
         proactive_advice = self.tracker.check_proactive_advice()
@@ -188,11 +209,57 @@ class LylaAgent:
         )
         return reply_text
 
+    @staticmethod
+    def format_speech_text(reply_text: str) -> str:
+        """Prepara la respuesta para TTS: omite logs técnicos, código y barras de rutas."""
+        if not reply_text:
+            return ""
+        text = reply_text
+        # Eliminar bloques de código ```...```
+        text = re.sub(r"```[\s\S]*?```", "", text)
+
+        # Filtrar líneas de log técnico agregadas por _execute_system_actions
+        tech_tag_re = re.compile(
+            r"^\s*(?:[\ue000-\uf8ff\U000f0000-\U000ffffd]\s*)*"
+            r"\[(?:Directorio|Código|App|Archivo(?::[^\]]*)?|Terminal:[^\]]*|Tema[^\]]*|Web|URL)\]"
+        )
+        kept_lines = []
+        had_action_ok = False
+        had_action_err = False
+        for line in text.splitlines():
+            if tech_tag_re.match(line):
+                if "" in line or "Error" in line:
+                    had_action_err = True
+                else:
+                    had_action_ok = True
+                continue
+            kept_lines.append(line)
+        text = "\n".join(kept_lines)
+
+        # Eliminar URLs largas
+        text = re.sub(r"https?://\S+", "", text)
+        # Simplificar rutas tipo ~/a/b o /home/usuario/a/b a 'a, b' (sin 'barra diagonal')
+        text = re.sub(r"(?:~/|/home/[^/\s]+/)([^\s,;:\"')`]+)", lambda m: m.group(1).replace("/", ", "), text)
+        # Otras rutas absolutas (/tmp/foo/bar -> foo, bar)
+        text = re.sub(r"(?<!\w)/([a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)+)", lambda m: m.group(1).replace("/", ", "), text)
+
+        # Limpiar Markdown, iconos Nerd Font y espacios sobrantes
+        text = text.replace("_", " ")
+        text = re.sub(r"[*#`~|═╔╗╚╝─│]", "", text)
+        text = re.sub(r"[\ue000-\uf8ff\U000f0000-\U000ffffd]", "", text)
+        text = re.sub(r"\s+", " ", text).strip()
+
+        if not text:
+            if had_action_err:
+                return "Hubo un problema al ejecutar la acción."
+            if had_action_ok:
+                return "Listo, acción completada."
+        return text
+
     def speak_reply(self, reply_text: str, interactive_cli: bool = True, force: bool = False):
-        """Limpia Markdown/iconos y reproduce la respuesta por voz si el audio está habilitado."""
+        """Limpia Markdown/iconos/rutas y reproduce la respuesta por voz si el audio está habilitado."""
         if force or self.config.audio_enabled:
-            clean_speech = re.sub(r'[*_#`~|═╔╗╚╝─│]', '', reply_text)
-            clean_speech = re.sub(r'[\ue000-\uf8ff\U000f0000-\U000ffffd]', '', clean_speech).strip()
+            clean_speech = self.format_speech_text(reply_text)
             if clean_speech:
                 self.tts.speak(clean_speech, play_audio=True, interactive_cli=interactive_cli)
 
@@ -213,25 +280,67 @@ class LylaAgent:
                 print(f"\n  [Alarma] No se pudo programar: {e}")
         return re.sub(alarm_pattern, "", reply_text).strip()
 
-    def _handle_system_actions(self, reply_text: str) -> str:
-        """Detecta y ejecuta acciones del sistema, terminal, archivos y aplicaciones generadas por LYLA."""
+    @staticmethod
+    def _extract_bracket_tags(text: str, tag_name: str):
+        """Extrae `[TAG_NAME: contenido]` respetando corchetes anidados (p. ej. [:7]) y comillas."""
+        prefix = f"[{tag_name}:"
+        results = []
+        out_parts = []
+        i = 0
+        n = len(text)
+        while i < n:
+            idx = text.find(prefix, i)
+            if idx == -1:
+                out_parts.append(text[i:])
+                break
+            out_parts.append(text[i:idx])
+            j = idx + len(prefix)
+            depth = 1
+            in_quote = None
+            escaped = False
+            while j < n and depth > 0:
+                ch = text[j]
+                if escaped:
+                    escaped = False
+                elif ch == "\\" and in_quote != "'":
+                    escaped = True
+                elif in_quote is not None:
+                    if ch == in_quote:
+                        in_quote = None
+                else:
+                    if ch in ("'", '"'):
+                        in_quote = ch
+                    elif ch == "[":
+                        depth += 1
+                    elif ch == "]":
+                        depth -= 1
+                j += 1
+            if depth == 0:
+                results.append(text[idx + len(prefix) : j - 1].strip())
+                i = j
+            else:
+                out_parts.append(prefix)
+                i = idx + len(prefix)
+        return results, "".join(out_parts)
+
+    def _execute_system_actions(self, reply_text: str):
+        """Ejecuta acciones del sistema y devuelve `(texto_limpio, observaciones_informativas)`."""
         action_results = []
+        info_observations = []
 
         # 1. OPEN_APP: [OPEN_APP: nombre_app]
-        app_pattern = r"\[OPEN_APP:\s*([^\]]+?)\s*\]"
-        for app in re.findall(app_pattern, reply_text):
-            res = self.terminal.open_app(app.strip())
+        apps, reply_text = self._extract_bracket_tags(reply_text, "OPEN_APP")
+        for app in apps:
+            res = self.terminal.open_app(app)
             icon = "" if res["success"] else ""
             action_results.append(f"{icon}  [App] {res['message']}")
-        reply_text = re.sub(app_pattern, "", reply_text)
 
         # 2. MKDIR: [MKDIR: ruta]
-        mkdir_pattern = r"\[MKDIR:\s*([^\]]+?)\s*\]"
-        for p_str in re.findall(mkdir_pattern, reply_text):
-            res = self.terminal.create_directory(p_str.strip())
+        dirs, reply_text = self._extract_bracket_tags(reply_text, "MKDIR")
+        for p_str in dirs:
+            res = self.terminal.create_directory(p_str)
             icon = "" if res["success"] else ""
             action_results.append(f"{icon}  [Directorio] {res['message']}")
-        reply_text = re.sub(mkdir_pattern, "", reply_text)
 
         # 3. WRITE_FILE: [WRITE_FILE: ruta <<EOF\ncontenido\nEOF]
         wf_pattern = r"\[WRITE_FILE:\s*([^\n<]+?)\s*<<\s*['\"]?EOF['\"]?\s*\r?\n([\s\S]*?)\r?\nEOF\s*\]"
@@ -243,42 +352,63 @@ class LylaAgent:
         reply_text = re.sub(wf_pattern, "", reply_text)
 
         # 4. READ_FILE: [READ_FILE: ruta]
-        rf_pattern = r"\[READ_FILE:\s*([^\]]+?)\s*\]"
-        for f_path in re.findall(rf_pattern, reply_text):
-            res = self.terminal.read_file(f_path.strip())
+        read_paths, reply_text = self._extract_bracket_tags(reply_text, "READ_FILE")
+        for f_path in read_paths:
+            res = self.terminal.read_file(f_path)
             if res["success"]:
                 action_results.append(f"  [Archivo: {res['path']}]\n```\n{res['content']}\n```")
+                info_observations.append(f"[Contenido de {res['path']}]\n{res['content']}")
             else:
                 action_results.append(f"  [Archivo] {res['message']}")
-        reply_text = re.sub(rf_pattern, "", reply_text)
+                info_observations.append(f"[Error leyendo {f_path}]: {res['message']}")
 
         # 5. EXEC: [EXEC: comando]
-        exec_pattern = r"\[EXEC:\s*([^\]]+?)\s*\]"
-        for cmd in re.findall(exec_pattern, reply_text):
-            res = self.terminal.run_command(cmd.strip())
+        exec_cmds, reply_text = self._extract_bracket_tags(reply_text, "EXEC")
+        for cmd in exec_cmds:
+            res = self.terminal.run_command(cmd)
             icon = "" if res["success"] else ""
             out_preview = res["output"]
             if len(out_preview.splitlines()) > 10:
                 lines = out_preview.splitlines()
                 out_preview = "\n".join(lines[:10]) + f"\n... ({len(lines)-10} líneas más)"
-            action_results.append(f"{icon}  [Terminal: `{cmd.strip()}`]\n{out_preview}")
-        reply_text = re.sub(exec_pattern, "", reply_text)
+            action_results.append(f"{icon}  [Terminal: `{cmd}`]\n{out_preview}")
+            info_observations.append(f"[Salida de `{cmd}` (ok={res['success']})]\n{res['output'][:3500]}")
 
-        # 6. THEME_SET: [THEME_SET: id_o_nombre]
-        theme_pattern = r"\[THEME_SET:\s*([^\]]+?)\s*\]"
-        for query in re.findall(theme_pattern, reply_text):
-            found = self.themes.find(query.strip())
+        # 6. WEB_SEARCH: [WEB_SEARCH: consulta]
+        web_queries, reply_text = self._extract_bracket_tags(reply_text, "WEB_SEARCH")
+        for query in web_queries:
+            res = self.terminal.web_search(query)
+            icon = "" if res["success"] else ""
+            action_results.append(f"{icon}  [Web] Búsqueda: {query}\n{res['output']}")
+            info_observations.append(f"[Resultados web para '{query}']\n{res['output']}")
+
+        # 7. FETCH_URL: [FETCH_URL: url]
+        urls, reply_text = self._extract_bracket_tags(reply_text, "FETCH_URL")
+        for url in urls:
+            res = self.terminal.fetch_url(url)
+            icon = "" if res["success"] else ""
+            action_results.append(f"{icon}  [URL] {url}\n{res['output'][:800]}")
+            info_observations.append(f"[Contenido de {url}]\n{res['output']}")
+
+        # 8. THEME_SET: [THEME_SET: id_o_nombre]
+        theme_queries, reply_text = self._extract_bracket_tags(reply_text, "THEME_SET")
+        for query in theme_queries:
+            found = self.themes.find(query)
             if found is not None:
                 self.set_theme(found.id)
                 action_results.append(f"  [Tema UI y System Prompt] Cambiado a: {found.name} ({found.id})")
             else:
-                action_results.append(f"  [Tema] No se encontró el tema '{query.strip()}'")
-        reply_text = re.sub(theme_pattern, "", reply_text)
+                action_results.append(f"  [Tema] No se encontró el tema '{query}'")
 
         cleaned = reply_text.strip()
         if action_results:
             actions_block = "\n".join(action_results)
             cleaned = f"{cleaned}\n\n{actions_block}" if cleaned else actions_block
+        return cleaned, info_observations
+
+    def _handle_system_actions(self, reply_text: str) -> str:
+        """Detecta y ejecuta acciones del sistema, terminal, archivos y aplicaciones generadas por LYLA."""
+        cleaned, _ = self._execute_system_actions(reply_text)
         return cleaned
 
     def get_models_status_report(self):
