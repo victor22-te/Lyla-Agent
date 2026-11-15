@@ -157,6 +157,8 @@ HUD_COMMANDS = [
     "/wallpaper",
     "/fondo",
     "/memory",
+    "/tema",
+    "/theme",
     "/voice",
     "/stop",
     "/exit",
@@ -558,7 +560,17 @@ def main(stdscr):
 
         active_prov, active_mod = agent.router.get_active_model()
         v_badge = " VOZ ON" if voice_enabled else " VOZ OFF"
-        theme = agent.themes.active
+        theme = agent.themes.sync_from_disk()
+        try:
+            synced_idx = agent.themes.ordered_ids().index(theme.id)
+            if synced_idx != mode_idx:
+                mode_idx = synced_idx
+                apply_palette(mode_idx)
+                if use_kitty_gfx:
+                    kitty_clear_images()
+                    last_kitty_state = None
+        except Exception:
+            pass
 
         # Header auto-ajustable al ancho de la ventana
         header_candidates = [

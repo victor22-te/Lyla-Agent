@@ -1,4 +1,4 @@
-# SKILLS & Comandos de LYLA (2099)
+# SKILLS & Comandos de LYLA
 
 Este documento registra todos los comandos interactivos y habilidades (skills) disponibles en el CLI de **LYLA**.
 
@@ -27,6 +27,7 @@ Todos los comandos cuentan con **autocompletado mediante la tecla `Tab`** en la 
 | `/voice` | — | Activa o desactiva la síntesis de voz en la nube (Edge-TTS) para las respuestas de LYLA. |
 | `/listen` | — | Inicia la grabación de voz por micrófono con PipeWire (`pw-record`), la transcribe en la nube (Groq Whisper / Gemini) y envía el mensaje a LYLA. |
 | `/memory` | — | Consulta y muestra los últimos recuerdos almacenados en la Memoria Episódica (SQLite). |
+| `/tema [nombre]` | `/theme`, `tema`, `theme` | Lista los temas disponibles o cambia el tema de la UI (HUD, escritorio GNOME, Kitty) y el system prompt / personalidad de LYLA (`spider-man-2099`, `miles-morales`, `symbiote`, `spider-man-classic`, `lyla-default`). |
 | `/exit` | `exit`, `salir`, `quit` | Cierra la sesión interactiva de LYLA de forma segura. |
 
 ### Atajos de Teclado (Control de Voz en Vivo)

@@ -86,6 +86,8 @@ class Theme:
     def __init__(self, data: dict):
         self.id: str = data["id"]
         self.name: str = data.get("name", self.id)
+        self.aliases: List[str] = [str(a).strip() for a in (data.get("aliases") or []) if str(a).strip()]
+        self.identity: str = str(data.get("identity") or "").strip()
         self.header: str = data.get("header", "")
         self.tagline: str = data.get("tagline", "")
         self.window_title: str = data.get("window_title", f"LYLA // {self.name} HUD")
@@ -323,11 +325,20 @@ class ThemeManager:
         self.default_id = default_id
         self.themes: Dict[str, Theme] = {}
         self._load_all()
+        self._settings_mtime: int = self._file_mtime(self.settings_file)
+        self._desktop_mtime: int = 0
         self._active_id = self._read_active_id()
         if self._active_id not in self.themes:
             self._active_id = default_id if default_id in self.themes else self._first_id()
         # Publicar el tema activo para el escritorio GNOME (la extensión lo lee).
         self.publish_desktop_theme()
+
+    @staticmethod
+    def _file_mtime(path: Path) -> int:
+        try:
+            return path.stat().st_mtime_ns if path.exists() else 0
+        except Exception:
+            return 0
 
     @property
     def desktop_theme_file(self) -> Path:
@@ -366,6 +377,7 @@ class ThemeManager:
             tmp = target.with_name(target.name + ".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(target)
+            self._desktop_mtime = self._file_mtime(target)
         except Exception as e:
             print(f"[Temas] No se pudo publicar el tema de escritorio: {e}")
 
@@ -407,10 +419,18 @@ class ThemeManager:
             return self.themes[q]
         nq = _normalize(q)
         for theme in self.list_themes():
-            if nq and (nq in _normalize(theme.name) or nq in _normalize(theme.id)):
+            if nq and (
+                nq in _normalize(theme.name)
+                or nq in _normalize(theme.id)
+                or any(nq == _normalize(alias) or nq in _normalize(alias) for alias in theme.aliases)
+            ):
                 return theme
         for theme in self.list_themes():
-            if q in theme.name.lower() or q in theme.id.lower():
+            if (
+                q in theme.name.lower()
+                or q in theme.id.lower()
+                or any(q in alias.lower() for alias in theme.aliases)
+            ):
                 return theme
         return None
 
@@ -436,6 +456,27 @@ class ThemeManager:
         except Exception:
             pass
         return self.default_id
+
+    def sync_from_disk(self) -> Theme:
+        """Detecta cambios de tema en settings.yaml o active-theme.json (p. ej. desde otra UI)."""
+        s_mtime = self._file_mtime(self.settings_file)
+        if s_mtime and s_mtime != self._settings_mtime:
+            self._settings_mtime = s_mtime
+            new_id = self._read_active_id()
+            if new_id in self.themes:
+                self._active_id = new_id
+
+        d_mtime = self._file_mtime(self.desktop_theme_file)
+        if d_mtime > self._desktop_mtime and d_mtime >= s_mtime:
+            self._desktop_mtime = d_mtime
+            try:
+                data = json.loads(self.desktop_theme_file.read_text(encoding="utf-8"))
+                ext_id = data.get("id")
+                if ext_id in self.themes:
+                    self._active_id = ext_id
+            except Exception:
+                pass
+        return self.active
 
     def set_active(self, theme_id: str) -> Theme:
         """Cambia el tema activo, lo persiste en settings.yaml y sincroniza GNOME."""
@@ -493,15 +534,36 @@ class ThemeManager:
                 out.append("theme:")
                 out.append(f"  active: {theme_id}")
             self.settings_file.write_text("\n".join(out) + "\n", encoding="utf-8")
+            self._settings_mtime = self._file_mtime(self.settings_file)
         except Exception as e:
             print(f"[Temas] No se pudo persistir el tema activo: {e}")
 
-    def persona_prompt(self, theme: Optional[Theme] = None) -> str:
-        """Texto de personalidad del tema activo, para inyectar al system prompt."""
+    def persona_prompt(self, theme: Optional[Theme] = None, mode_changed: bool = False) -> str:
+        """Bloque de modo UI activo y personalidad del tema, para inyectar al system prompt."""
         theme = theme or self.active
-        if not theme or not theme.persona:
+        if not theme:
             return ""
-        return f"\n\n---\n\n{theme.persona}"
+        lines = [
+            "\n\n---\n",
+            "### MODO UI ACTIVO Y PERSONALIDAD DE LYLA (PRIORIDAD MÁXIMA):",
+            f"- **Tema / Modo UI detectado:** {theme.name} (`id: {theme.id}`, animación: `{theme.animation}`, cabecera: `{theme.header}`)",
+        ]
+        if theme.identity:
+            lines.append(f"- **Identidad obligatoria en este modo:** {theme.identity}")
+        if mode_changed:
+            lines.append(
+                f"- **CAMBIO DE TEMA EN VIVO DETECTADO:** El usuario acaba de cambiar la UI al modo "
+                f"**{theme.name} (`{theme.id}`)**. Abandona por completo la personalidad o estilo de mensajes "
+                f"anteriores en el historial y responde desde este instante con tu nueva identidad y tono."
+            )
+        lines.append(
+            "- **Regla de coherencia:** Si el usuario te pregunta quién eres, qué modo tienes o cómo te ves, "
+            "identifícate explícitamente según este modo activo."
+        )
+        if theme.persona:
+            lines.append("")
+            lines.append(theme.persona)
+        return "\n".join(lines)
 
     def build_css(self, theme: Optional[Theme] = None) -> bytes:
         """Genera el CSS del HUD con los colores del tema. Devuelve bytes para Gtk.CssProvider."""

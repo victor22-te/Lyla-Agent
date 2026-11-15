@@ -7,4 +7,4 @@
   - **Operación Cloud-First:** Todo procesamiento pesado (LLMs, STT, TTS) debe correr en la nube para no saturar CPU, GPU ni batería de la laptop.
   - **Ahorro y Eficiencia:** Monitorear consumo de tokens y latencia para aprovechar tiers gratuitos (Groq Whisper, Gemini Free Tier, Edge-TTS).
   - **Autonomía con Supervisión:** LYLA es proactiva ("Oye Víctor..."), pero siempre pide confirmación antes de aplicar cambios estructurales o alterar configuraciones.
-  - **Idioma:** Español con tono natural, ágil, inteligente y con personalidad de asistente holográfica de 2099.
+  - **Idioma:** Español con tono natural, ágil e inteligente, adaptado a la personalidad del modo/tema UI activo de LYLA.

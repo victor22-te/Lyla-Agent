@@ -1,5 +1,7 @@
+import getpass
 import re
 import threading
+from pathlib import Path
 from typing import Optional
 from .config import Config
 from .themes import ThemeManager
@@ -44,17 +46,49 @@ class LylaAgent:
         )
         self.system = SystemTools(on_alarm_trigger=self.speak_reply)
         self.terminal = TerminalTools()
+        self._last_prompt_theme_id: str = self.themes.active_id
 
-    def _build_runtime_context(self) -> str:
-        """Inyecta el estado real en vivo (modelo activo, tokens reales, sistema y agenda) en el prompt."""
+    @staticmethod
+    def _detect_desktop_dir(home: Path) -> Path:
+        """Detecta el directorio real de Escritorio (XDG_DESKTOP_DIR o Desktop/Escritorio)."""
+        user_dirs = home / ".config" / "user-dirs.dirs"
+        if user_dirs.exists():
+            try:
+                for line in user_dirs.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if line.startswith("XDG_DESKTOP_DIR="):
+                        val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                        val = val.replace("$HOME", str(home))
+                        candidate = Path(val).expanduser()
+                        if candidate.exists():
+                            return candidate
+                        break
+            except Exception:
+                pass
+        for name in ("Escritorio", "Desktop"):
+            cand = home / name
+            if cand.exists():
+                return cand
+        return home / "Escritorio"
+
+    def _build_runtime_context(self, active_theme=None) -> str:
+        """Inyecta el estado real en vivo (tema UI activo, modelo, rutas reales, tokens, sistema y agenda) en el prompt."""
+        active_theme = active_theme or self.themes.active
         active_provider, active_model = self.router.get_active_model()
         stats = self.tracker.get_summary()
         avail = ", ".join(f"{o['provider']}:{o['model']}" for o in self.router.get_available_models())
+        themes_avail = ", ".join(f"{t.id} ({t.name})" for t in self.themes.list_themes())
         cal_ctx = self.calendar.get_prompt_context()
         sys_stat = self.system.get_system_status()
+        home_dir = Path.home()
+        linux_user = getpass.getuser()
+        desktop_dir = self._detect_desktop_dir(home_dir)
         return (
             "\n\n---\n\n"
             "### Estado en Tiempo Real del Sistema (Runtime Actual — Usa SIEMPRE estos datos reales si Víctor pregunta):\n"
+            f"- Modo / Tema UI ACTIVO en este instante: **{active_theme.name}** (`{active_theme.id}`, animación: `{active_theme.animation}`)\n"
+            f"- Temas UI disponibles: {themes_avail}\n"
+            f"- Entorno Linux REAL: usuario `{linux_user}`, HOME `{home_dir}`, Escritorio `{desktop_dir}`, CWD `{self.terminal.default_cwd}`\n"
             f"- Proveedor y Modelo LLM ACTIVO en este instante: **{active_provider} ({active_model})**\n"
             f"- Modelos disponibles para cambiar con `/model`: {avail}\n"
             f"- Tokens reales consumidos en esta sesión: {stats['total_tokens_in']} entrada / {stats['total_tokens_out']} salida ({stats['total_tokens']} totales)\n"
@@ -67,30 +101,39 @@ class LylaAgent:
             "- Si Víctor te pide programar una alarma o temporizador (ej. 'pon una alarma en 5m para...'), incluye al final de tu respuesta la etiqueta exacta: "
             "`[ALARM_ADD: 5m | Mensaje de la alarma]`.\n\n"
             "### Control Autónomo de Terminal y Sistema Arch Linux:\n"
-            "Tienes control sobre el sistema Arch Linux de Víctor a través de tu enlace neuronal 2099. "
-            "Cuando Víctor te pida realizar acciones en su sistema, usa SIEMPRE estas etiquetas ejecutables en tu respuesta:\n"
+            f"Tienes control sobre el sistema Arch Linux de Víctor (`{home_dir}`) a través de tu enlace con el sistema. "
+            f"IMPORTANTE: Usa SIEMPRE rutas reales bajo `{home_dir}` (ej. `{desktop_dir}/...` o `~/...`); NUNCA inventes rutas como `/home/victor/...`. "
+            "Cuando Víctor te pida realizar acciones en su sistema, incluye SIEMPRE una respuesta breve con tu personalidad MÁS estas etiquetas exactas:\n"
             " • Abrir aplicaciones de escritorio (kitty, firefox, code, spotify, nautilus, discord, etc.): `[OPEN_APP: nombre_app]`\n"
             " • Crear carpetas o directorios: `[MKDIR: /ruta/carpeta]`\n"
             " • Escribir o editar archivos de código o scripts: `[WRITE_FILE: /ruta/archivo.py <<EOF\ncontenido\nEOF]`\n"
             " • Leer archivos existentes: `[READ_FILE: /ruta/archivo]`\n"
             " • Ejecutar comandos en la terminal de Linux (inspeccionar archivos, git, paquetes, etc.): `[EXEC: comando_bash]`\n"
-            "Siempre responde de forma conversacional con tu personalidad y añade las etiquetas necesarias para ejecutar las acciones en el sistema."
+            " • Cambiar tu tema UI y personalidad (SOLO si Víctor lo pide explícitamente): `[THEME_SET: id_o_nombre]`\n"
+            "Siempre responde de forma conversacional con la personalidad del modo UI activo y añade las etiquetas necesarias para ejecutar las acciones en el sistema."
+        )
+
+    def build_system_prompt(self, user_text: str = "") -> str:
+        """Construye el system prompt completo sincronizando el tema UI activo desde disco."""
+        active_theme = self.themes.sync_from_disk()
+        mode_changed = bool(self._last_prompt_theme_id and active_theme.id != self._last_prompt_theme_id)
+        return (
+            self.memory.build_system_prompt(user_text)
+            + self._build_runtime_context(active_theme)
+            + self.themes.persona_prompt(active_theme, mode_changed=mode_changed)
         )
 
     def process_message(self, user_text: str, voice_reply: bool = False) -> str:
         """
         Procesa el mensaje de Víctor:
-        1. Inyecta memoria declarativa + episódica + estado en tiempo real en el prompt.
+        1. Sincroniza el tema UI activo e inyecta memoria + runtime + personalidad activa en el prompt.
         2. Obtiene respuesta del router LLM.
         3. Verifica si hay sugerencias proactivas ("Oye Víctor...").
         4. Registra en memoria de sesión y detecta si hay que guardar un recuerdo o evento.
         5. Reproduce respuesta por voz si voice_reply está activo.
         """
-        system_prompt = (
-            self.memory.build_system_prompt(user_text)
-            + self.themes.persona_prompt()
-            + self._build_runtime_context()
-        )
+        system_prompt = self.build_system_prompt(user_text)
+        self._last_prompt_theme_id = self.themes.active_id
         history = self.memory.session.get_history()
 
         # Generar respuesta con LLM
@@ -191,9 +234,10 @@ class LylaAgent:
         reply_text = re.sub(mkdir_pattern, "", reply_text)
 
         # 3. WRITE_FILE: [WRITE_FILE: ruta <<EOF\ncontenido\nEOF]
-        wf_pattern = r"\[WRITE_FILE:\s*([^\s<]+)\s*<<EOF\n([\s\S]*?)\nEOF\s*\]"
+        wf_pattern = r"\[WRITE_FILE:\s*([^\n<]+?)\s*<<\s*['\"]?EOF['\"]?\s*\r?\n([\s\S]*?)\r?\nEOF\s*\]"
         for f_path, content in re.findall(wf_pattern, reply_text):
-            res = self.terminal.write_file(f_path.strip(), content)
+            clean_path = f_path.strip().strip('"').strip("'")
+            res = self.terminal.write_file(clean_path, content)
             icon = "" if res["success"] else ""
             action_results.append(f"{icon}  [Código] {res['message']}")
         reply_text = re.sub(wf_pattern, "", reply_text)
@@ -220,9 +264,21 @@ class LylaAgent:
             action_results.append(f"{icon}  [Terminal: `{cmd.strip()}`]\n{out_preview}")
         reply_text = re.sub(exec_pattern, "", reply_text)
 
+        # 6. THEME_SET: [THEME_SET: id_o_nombre]
+        theme_pattern = r"\[THEME_SET:\s*([^\]]+?)\s*\]"
+        for query in re.findall(theme_pattern, reply_text):
+            found = self.themes.find(query.strip())
+            if found is not None:
+                self.set_theme(found.id)
+                action_results.append(f"  [Tema UI y System Prompt] Cambiado a: {found.name} ({found.id})")
+            else:
+                action_results.append(f"  [Tema] No se encontró el tema '{query.strip()}'")
+        reply_text = re.sub(theme_pattern, "", reply_text)
+
         cleaned = reply_text.strip()
         if action_results:
-            cleaned += "\n\n" + "\n".join(action_results)
+            actions_block = "\n".join(action_results)
+            cleaned = f"{cleaned}\n\n{actions_block}" if cleaned else actions_block
         return cleaned
 
     def get_models_status_report(self):

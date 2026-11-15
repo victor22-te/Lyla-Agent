@@ -16,6 +16,19 @@ class TerminalTools:
     def __init__(self, default_cwd: Optional[str] = None):
         self.default_cwd = Path(default_cwd or os.path.expanduser("~")).resolve()
 
+    def _resolve_path(self, path_str: str) -> Path:
+        """Resuelve rutas relativas, `~` y corrige `/home/<usuario_inexistente>/...` al HOME real."""
+        p = Path(path_str.strip()).expanduser()
+        if p.is_absolute():
+            parts = p.parts
+            if len(parts) >= 3 and parts[1] == "home":
+                candidate_home = Path("/home") / parts[2]
+                if candidate_home != self.default_cwd and not candidate_home.exists():
+                    p = self.default_cwd.joinpath(*parts[3:])
+        else:
+            p = self.default_cwd / p
+        return p
+
     def run_command(self, cmd: str, timeout: int = 20, cwd: Optional[str] = None) -> Dict[str, Any]:
         """Ejecuta un comando de shell en Linux con timeout y protección de comandos destructivos."""
         cmd_clean = cmd.strip()
@@ -78,9 +91,7 @@ class TerminalTools:
     def create_directory(self, path_str: str) -> Dict[str, Any]:
         """Crea un directorio (equivalente a mkdir -p)."""
         try:
-            p = Path(path_str.strip()).expanduser()
-            if not p.is_absolute():
-                p = self.default_cwd / p
+            p = self._resolve_path(path_str)
             p.mkdir(parents=True, exist_ok=True)
             return {
                 "success": True,
@@ -182,9 +193,7 @@ class TerminalTools:
     def write_file(self, path_str: str, content: str) -> Dict[str, Any]:
         """Escribe o edita un archivo de código o texto."""
         try:
-            p = Path(path_str.strip()).expanduser()
-            if not p.is_absolute():
-                p = self.default_cwd / p
+            p = self._resolve_path(path_str)
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, encoding="utf-8")
             lines_count = len(content.splitlines())
@@ -204,9 +213,7 @@ class TerminalTools:
     def read_file(self, path_str: str, max_lines: int = 150) -> Dict[str, Any]:
         """Lee el contenido de un archivo."""
         try:
-            p = Path(path_str.strip()).expanduser()
-            if not p.is_absolute():
-                p = self.default_cwd / p
+            p = self._resolve_path(path_str)
             if not p.exists():
                 return {"success": False, "content": "", "message": f"El archivo no existe: {p}"}
             if p.is_dir():

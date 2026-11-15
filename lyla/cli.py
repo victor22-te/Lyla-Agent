@@ -47,6 +47,8 @@ CLI_COMMANDS = [
     "/voice",
     "/listen",
     "/memory",
+    "/tema",
+    "/theme",
     "/model",
     "/modelo",
     "/help",
@@ -72,6 +74,8 @@ BARE_COMMANDS = [
     "fondo",
     "status",
     "stats",
+    "tema",
+    "theme",
     "model",
     "modelo",
     "exit",
@@ -101,13 +105,18 @@ def setup_autocomplete(agent: LylaAgent):
                     candidates.append(opt["model"])
                 candidates.append(str(idx))
             matches = [c for c in candidates if c.lower().startswith(text.lower())]
+        elif stripped and (
+            stripped.startswith(("/tema ", "/theme ", "tema ", "theme "))
+        ):
+            candidates = [t.id for t in agent.themes.list_themes()] + ["venom", "2099", "miles", "clasico", "lyla"]
+            matches = [c for c in candidates if c.lower().startswith(text.lower())]
         elif not tokens or (len(tokens) == 1 and not line.endswith(" ")):
             # Autocompletar comandos principales
             if text.startswith("/") or not text:
                 pool = CLI_COMMANDS
             else:
                 pool = CLI_COMMANDS + BARE_COMMANDS
-            matches = [cmd + " " if cmd in ("/model", "/modelo") and cmd == text else cmd
+            matches = [cmd + " " if cmd in ("/model", "/modelo", "/tema", "/theme") and cmd == text else cmd
                        for cmd in pool if cmd.lower().startswith(text.lower())]
         else:
             matches = []
@@ -164,6 +173,7 @@ def print_commands_list():
         f"  {BOLD}/voice{RESET}                    : Activa o desactiva la síntesis de voz (Edge-TTS)\n"
         f"  {BOLD}/listen{RESET}                   : Graba tu voz con micrófono y la transcribe en la nube\n"
         f"  {BOLD}/memory{RESET}                   : Muestra los recuerdos guardados en Memoria Episódica (SQLite)\n"
+        f"  {BOLD}/tema{RESET} [nombre]            : Lista o cambia el tema UI y el system prompt de LYLA\n"
         f"  {BOLD}/exit{RESET}                     : Cierra la sesión de LYLA\n"
         f"\n{CYAN}{BOLD}  Atajos durante la voz de LYLA:{RESET}\n"
         f"  {BOLD}[Espacio]{RESET}, {BOLD}[Enter]{RESET}, {BOLD}[q]{RESET}, {BOLD}[Esc]{RESET} o {BOLD}[Ctrl+C]{RESET} : Silencia la voz al instante y devuelve el prompt sin salir del CLI\n"
@@ -193,7 +203,8 @@ def main():
     print(BANNER)
     print(
         f"{GREEN}󰯊  Sistema en línea.{RESET} Proveedor por defecto: "
-        f"{YELLOW}{active_provider}{RESET} ({BOLD}{active_model}{RESET})"
+        f"{YELLOW}{active_provider}{RESET} ({BOLD}{active_model}{RESET}) • "
+        f"Tema/Modo activo: {CYAN}{agent.themes.active.name}{RESET}"
     )
     print(
         f"Comandos rápidos (Tab para autocompletar): "
@@ -387,6 +398,23 @@ def main():
                         date = m['created_at'][:16]
                         print(f"  [{date}] [{m['category'].upper()}] (Imp: {m['importance']}) {m['summary']}")
                 print()
+                continue
+
+            elif cmd in ["/tema", "/theme", "tema", "theme"]:
+                if not cmd_arg:
+                    agent.themes.sync_from_disk()
+                    print(f"\n{CYAN}{BOLD}  Temas y Personalidades de LYLA:{RESET}")
+                    for t in agent.themes.list_themes():
+                        mark = f"{GREEN}●{RESET}" if t.id == agent.themes.active_id else " "
+                        print(f"  {mark} [{YELLOW}{t.id}{RESET}] {BOLD}{t.name}{RESET}")
+                    print(f"  {CYAN}Uso:{RESET} {BOLD}/tema <id o nombre>{RESET} (ej. /tema venom, /tema miles, /tema clasico)\n")
+                else:
+                    theme = agent.themes.find(cmd_arg)
+                    if theme is None:
+                        print(f"\n{YELLOW}  No encontré el tema '{cmd_arg}'. Usa /tema para ver la lista.{RESET}\n")
+                    else:
+                        agent.set_theme(theme.id)
+                        print(f"\n{GREEN}  Tema y System Prompt cambiados a:{RESET} {BOLD}{theme.name}{RESET} ({theme.id})\n")
                 continue
 
             elif cmd == "/listen":
