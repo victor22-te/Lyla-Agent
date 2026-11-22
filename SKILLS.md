@@ -13,7 +13,7 @@ Todos los comandos cuentan con **autocompletado mediante la tecla `Tab`** en la 
 | Comando | Alias soportados | Descripción |
 | :--- | :--- | :--- |
 | `/comands` | `/commands`, `/comandos`, `/help`, `comands` | Muestra la lista de todos los comandos disponibles en el CLI. |
-| `/run <comando>` | `/exec`, `run`, `exec` | Ejecuta comandos directamente en la terminal de Arch Linux y muestra la salida en vivo. |
+| `/run <comando>` | `/exec`, `run`, `exec` | Ejecuta comandos directamente en la terminal de Arch Linux y muestra la salida en vivo (comandos interactivos/TUI como `agy`, `nvim` o `htop` se ejecutan en una TTY real o ventana de terminal). |
 | `/open <app>` | `/abrir`, `open`, `abrir` | Abre aplicaciones de escritorio en segundo plano (kitty, firefox, spotify, code, nautilus...). |
 | `/mkdir <ruta>` | `mkdir` | Crea directorios o carpetas en el sistema (`mkdir -p`). |
 | `/model [opción]` | `/modelo`, `model`, `modelo` | Sin argumentos, rota al siguiente proveedor/modelo disponible (Gemini ↔ Groq). Con argumento (`/model groq`, `/model gemini`, `/model 2`, `/model openai/gpt-oss-120b`), selecciona ese modelo directamente. Soporta autocompletado de modelos con `Tab`. |

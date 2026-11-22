@@ -4,10 +4,11 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 
 class TerminalTools:
@@ -16,8 +17,427 @@ class TerminalTools:
     Permite al agente ejecutar comandos en Arch Linux, gestionar carpetas/archivos y abrir apps.
     """
 
+    _DANGEROUS_PATTERNS = (
+        r"\brm\s+-[rfR]*\s+/\s*$",
+        r"\brm\s+-[rfR]*\s+/\*",
+        r"\bmkfs\b",
+        r":\(\)\s*\{\s*:\|:&\s*\};:",
+        r"\bdd\s+if=.*of=/dev/sd",
+    )
+
+    _ALWAYS_TUI_COMMANDS = frozenset({
+        "vim", "nvim", "vi", "nano", "micro", "hx", "helix", "kak", "pico", "joe",
+        "htop", "btop", "atop", "nvtop", "glances", "iotop", "iftop", "bandwhich",
+        "btm", "bottom", "lazygit", "lazydocker", "gitui", "tig", "yazi", "ranger",
+        "lf", "nnn", "mc", "ncdu", "k9s", "alsamixer", "pulsemixer", "nmtui",
+        "cmatrix", "cbonsai", "tmux", "screen", "zellij", "spider-hud", "fzf",
+        "less", "more", "most", "man",
+    })
+
+    _AI_TUI_COMMANDS = frozenset({"agy", "claude", "opencode", "codex"})
+    _AI_TUI_NON_INTERACTIVE_SUBCMDS = frozenset({
+        "acp", "agent", "agents", "changelog", "help", "install", "mcp",
+        "mic-serve", "models", "plugin", "plugins", "remote-control", "update",
+    })
+    _AI_TUI_NON_INTERACTIVE_FLAGS = frozenset({
+        "-p", "--print", "--prompt", "--output-format", "--input-format",
+    })
+
+    _SHELL_COMMANDS = frozenset({"bash", "zsh", "fish", "sh"})
+    _REPL_COMMANDS = frozenset({
+        "python", "python3", "ipython", "node", "irb", "lua", "sqlite3", "psql", "mysql",
+    })
+
+    _TTY_ERROR_SIGNATURES = (
+        "open /dev/tty",
+        "could not open tty",
+        "error opening tty",
+        "failed to open tty",
+        "failed to open /dev/tty",
+        "can't open /dev/tty",
+        "not a tty",
+        "not a terminal",
+        "inappropriate ioctl for device",
+        "stdin is not a terminal",
+        "a terminal is required",
+        "error opening terminal",
+        "must be run in a terminal",
+        "requires a tty",
+        "requires a terminal",
+        "tcgetattr",
+    )
+
+    _TUI_APP_BINARIES = frozenset({
+        "agy", "claude", "opencode", "codex", "vim", "nvim", "vi", "nano",
+        "micro", "hx", "helix", "htop", "btop", "top", "lazygit", "lazydocker",
+        "yazi", "ranger", "lf", "mc", "ncdu", "k9s", "tig", "alsamixer",
+        "pulsemixer", "nmtui", "tmux", "spider-hud",
+    })
+
     def __init__(self, default_cwd: Optional[str] = None):
         self.default_cwd = Path(default_cwd or os.path.expanduser("~")).resolve()
+
+    def _build_env(self) -> Dict[str, str]:
+        """Construye el entorno de ejecución asegurando ~/.local/bin en PATH."""
+        env = os.environ.copy()
+        local_bin = str(Path.home() / ".local" / "bin")
+        current_path = env.get("PATH", "")
+        path_parts = current_path.split(os.pathsep) if current_path else []
+        if Path(local_bin).is_dir() and local_bin not in path_parts:
+            env["PATH"] = f"{local_bin}{os.pathsep}{current_path}" if current_path else local_bin
+        return env
+
+    @classmethod
+    def _is_dangerous_command(cls, cmd_clean: str) -> bool:
+        return any(re.search(pat, cmd_clean) for pat in cls._DANGEROUS_PATTERNS)
+
+    def _resolve_cwd(self, cwd: Optional[str]) -> Path:
+        target_cwd = Path(cwd).expanduser().resolve() if cwd else self.default_cwd
+        if not target_cwd.exists():
+            target_cwd = Path(os.path.expanduser("~"))
+        return target_cwd
+
+    @staticmethod
+    def has_interactive_tty() -> bool:
+        """Indica si stdin y stdout están conectados a una terminal interactiva real."""
+        try:
+            return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+        except Exception:
+            return False
+
+    @classmethod
+    def has_tty_error(cls, output: str) -> bool:
+        """Detecta en la salida si un comando falló por ausencia de TTY/terminal."""
+        low = (output or "").lower()
+        if any(sig in low for sig in cls._TTY_ERROR_SIGNATURES):
+            return True
+        return ("tty" in low or "/dev/tty" in low) and "no such device or address" in low
+
+    @staticmethod
+    def _split_shell_segments(cmd: str) -> List[Tuple[str, bool, bool]]:
+        """Divide un comando compuesto respetando comillas y devuelve (segmento, stdin_piped, backgrounded)."""
+        segments: List[Tuple[str, bool, bool]] = []
+        buf: List[str] = []
+        quote: Optional[str] = None
+        escaped = False
+        stdin_piped = False
+        i = 0
+        n = len(cmd)
+
+        while i < n:
+            ch = cmd[i]
+            if escaped:
+                buf.append(ch)
+                escaped = False
+                i += 1
+                continue
+            if ch == "\\" and quote != "'":
+                buf.append(ch)
+                escaped = True
+                i += 1
+                continue
+            if quote is not None:
+                buf.append(ch)
+                if ch == quote:
+                    quote = None
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                buf.append(ch)
+                i += 1
+                continue
+
+            if ch in (";", "\n"):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append((seg, stdin_piped, False))
+                buf.clear()
+                stdin_piped = False
+                i += 1
+                continue
+            if ch == "&":
+                if i + 1 < n and cmd[i + 1] == "&":
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append((seg, stdin_piped, False))
+                    buf.clear()
+                    stdin_piped = False
+                    i += 2
+                    continue
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append((seg, stdin_piped, True))
+                buf.clear()
+                stdin_piped = False
+                i += 1
+                continue
+            if ch == "|":
+                is_or = i + 1 < n and cmd[i + 1] == "|"
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append((seg, stdin_piped, False))
+                buf.clear()
+                stdin_piped = not is_or
+                i += 2 if is_or else 1
+                continue
+
+            buf.append(ch)
+            i += 1
+
+        tail = "".join(buf).strip()
+        if tail:
+            segments.append((tail, stdin_piped, False))
+        return segments
+
+    @classmethod
+    def _segment_is_interactive(cls, segment: str, stdin_piped: bool) -> bool:
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            return False
+
+        # Omitir asignaciones de entorno iniciales (FOO=bar cmd)
+        idx = 0
+        while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx]):
+            idx += 1
+
+        # Omitir wrappers transparentes
+        while idx < len(tokens):
+            tok = Path(tokens[idx]).name.lower()
+            if tok in {"command", "builtin", "exec", "time"}:
+                idx += 1
+            elif tok == "env":
+                idx += 1
+                while idx < len(tokens) and (
+                    tokens[idx].startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx])
+                ):
+                    if tokens[idx] in {"-u", "--unset", "-C", "--chdir"} and idx + 1 < len(tokens):
+                        idx += 2
+                    else:
+                        idx += 1
+            elif tok == "nice":
+                idx += 1
+                if idx < len(tokens) and tokens[idx] == "-n":
+                    idx += 2
+            elif tok in {"sudo", "doas"}:
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    if tokens[idx] in {"-i", "-s"}:
+                        return True
+                    if tokens[idx] in {"-u", "-g", "-p", "-C", "-h"} and idx + 1 < len(tokens):
+                        idx += 2
+                    else:
+                        idx += 1
+            else:
+                break
+
+        if idx >= len(tokens):
+            return False
+
+        base = Path(tokens[idx]).name.lower()
+        args = tokens[idx + 1 :]
+
+        if any(a in {"-h", "--help", "--version"} for a in args):
+            return False
+
+        if base in cls._ALWAYS_TUI_COMMANDS:
+            return True
+
+        if base == "top":
+            for a in args:
+                if a == "--batch" or (a.startswith("-") and not a.startswith("--") and "b" in a[1:]):
+                    return False
+            return True
+
+        if base == "emacs":
+            if any(a in {"-batch", "--batch", "--script"} for a in args):
+                return False
+            return "-nw" in args or "--no-window-system" in args
+
+        if base in cls._AI_TUI_COMMANDS:
+            for a in args:
+                flag_name = a.split("=", 1)[0]
+                if flag_name in cls._AI_TUI_NON_INTERACTIVE_FLAGS or a in {"-v", "-V"}:
+                    return False
+            pos = [a for a in args if not a.startswith("-")]
+            if pos and pos[0].lower() in cls._AI_TUI_NON_INTERACTIVE_SUBCMDS:
+                return False
+            return True
+
+        if base in cls._SHELL_COMMANDS:
+            if stdin_piped:
+                return False
+            for a in args:
+                if a.startswith("-"):
+                    if not a.startswith("--") and "c" in a[1:]:
+                        return False
+                else:
+                    return False
+            return True
+
+        if base in cls._REPL_COMMANDS:
+            if stdin_piped:
+                return False
+            if "-i" in args:
+                return True
+            for a in args:
+                if a in {"-c", "-m", "-e", "-V"} or a.startswith("--"):
+                    return False
+                if not a.startswith("-"):
+                    return False
+            return True
+
+        if base == "ssh":
+            ssh_value_opts = set("bcDEeFIiJLlmOopQRSWw")
+            pos_count = 0
+            j = 0
+            while j < len(args):
+                a = args[j]
+                if a == "--":
+                    pos_count += len(args) - (j + 1)
+                    break
+                if a.startswith("-") and len(a) > 1:
+                    if len(a) == 2 and a[1] in ssh_value_opts:
+                        j += 2
+                        continue
+                    j += 1
+                    continue
+                pos_count += 1
+                j += 1
+            return pos_count == 1
+
+        return False
+
+    @classmethod
+    def is_interactive_command(cls, cmd: str) -> bool:
+        """Determina si un comando requiere una terminal interactiva (TTY/TUI)."""
+        cmd_clean = (cmd or "").strip()
+        if not cmd_clean:
+            return False
+        for segment, stdin_piped, backgrounded in cls._split_shell_segments(cmd_clean):
+            if backgrounded:
+                continue
+            if cls._segment_is_interactive(segment, stdin_piped):
+                return True
+        return False
+
+    def _find_terminal_command(self, cwd: Path, wrapper: str) -> Optional[Tuple[str, List[str]]]:
+        """Devuelve (nombre_terminal, argv) para el primer emulador de terminal disponible."""
+        env_path = self._build_env().get("PATH", "")
+        candidates: List[Tuple[str, List[str]]] = [
+            ("kitty", ["kitty", "--directory", str(cwd), "-e", "/bin/bash", "-c", wrapper]),
+            ("gnome-terminal", ["gnome-terminal", "--working-directory", str(cwd), "--", "/bin/bash", "-c", wrapper]),
+            ("kgx", ["kgx", "--working-directory", str(cwd), "-e", "/bin/bash", "-c", wrapper]),
+            ("konsole", ["konsole", "--workdir", str(cwd), "-e", "/bin/bash", "-c", wrapper]),
+            ("alacritty", ["alacritty", "--working-directory", str(cwd), "-e", "/bin/bash", "-c", wrapper]),
+            ("wezterm", ["wezterm", "start", "--cwd", str(cwd), "--", "/bin/bash", "-c", wrapper]),
+            ("foot", ["foot", "-D", str(cwd), "/bin/bash", "-c", wrapper]),
+            ("xterm", ["xterm", "-e", "/bin/bash", "-c", wrapper]),
+        ]
+        for term_name, argv in candidates:
+            if shutil.which(term_name, path=env_path):
+                return term_name, argv
+        return None
+
+    def launch_in_terminal(self, cmd: str, cwd: Optional[str] = None) -> Dict[str, Any]:
+        """Lanza un comando interactivo/TUI dentro de una ventana real de terminal (kitty/fallback)."""
+        cmd_clean = cmd.strip()
+        if not cmd_clean:
+            return {"success": False, "output": "Comando vacío", "returncode": -1}
+        if self._is_dangerous_command(cmd_clean):
+            return {
+                "success": False,
+                "output": f"Comando bloqueado por el protocolo de seguridad de LYLA: '{cmd_clean}'",
+                "returncode": 1,
+            }
+
+        target_cwd = self._resolve_cwd(cwd)
+        wrapper = (
+            '/bin/bash -c "$LYLA_TERM_CMD"; rc=$?; '
+            'if [ $rc -ne 0 ]; then echo; '
+            'read -r -p "[Proceso terminó con código $rc — Presiona Enter para cerrar] " _; fi'
+        )
+        found = self._find_terminal_command(target_cwd, wrapper)
+        if not found:
+            return {
+                "success": False,
+                "needs_tty": True,
+                "output": (
+                    f"El comando '{cmd_clean}' requiere una terminal interactiva (TTY), "
+                    "pero no se encontró ningún emulador de terminal (kitty, gnome-terminal, etc.)."
+                ),
+                "returncode": 1,
+            }
+
+        term_name, argv = found
+        env = self._build_env()
+        env["LYLA_TERM_CMD"] = cmd_clean
+        try:
+            subprocess.Popen(
+                argv,
+                cwd=str(target_cwd),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {
+                "success": True,
+                "launched_terminal": True,
+                "terminal": term_name,
+                "output": f"Comando interactivo lanzado en una nueva ventana de {term_name}.",
+                "returncode": 0,
+            }
+        except Exception as e:
+            return {
+                "success": False,
+                "output": f"Error abriendo '{cmd_clean}' en {term_name}: {e}",
+                "returncode": 1,
+            }
+
+    def run_interactive_in_current_tty(self, cmd: str, cwd: Optional[str] = None) -> Dict[str, Any]:
+        """Ejecuta un comando interactivo heredando la TTY actual (para lyla.cli)."""
+        cmd_clean = cmd.strip()
+        if not cmd_clean:
+            return {"success": False, "output": "Comando vacío", "returncode": -1}
+        if self._is_dangerous_command(cmd_clean):
+            return {
+                "success": False,
+                "output": f"Comando bloqueado por el protocolo de seguridad de LYLA: '{cmd_clean}'",
+                "returncode": 1,
+            }
+
+        target_cwd = self._resolve_cwd(cwd)
+        try:
+            res = subprocess.run(
+                cmd_clean,
+                shell=True,
+                cwd=str(target_cwd),
+                env=self._build_env(),
+                executable="/bin/bash",
+            )
+            return {
+                "success": res.returncode == 0,
+                "interactive": True,
+                "output": f"Sesión interactiva finalizada (código {res.returncode}).",
+                "returncode": res.returncode,
+            }
+        except KeyboardInterrupt:
+            return {
+                "success": False,
+                "interactive": True,
+                "output": "Proceso interactivo interrumpido por el usuario.",
+                "returncode": 130,
+            }
+        except Exception as e:
+            return {
+                "success": False,
+                "interactive": True,
+                "output": f"Error ejecutando comando interactivo: {e}",
+                "returncode": 1,
+            }
 
     def _resolve_path(self, path_str: str) -> Path:
         """Resuelve rutas relativas, `~` y corrige `/home/<usuario_inexistente>/...` al HOME real."""
@@ -32,37 +452,47 @@ class TerminalTools:
             p = self.default_cwd / p
         return p
 
-    def run_command(self, cmd: str, timeout: int = 20, cwd: Optional[str] = None) -> Dict[str, Any]:
-        """Ejecuta un comando de shell en Linux con timeout y protección de comandos destructivos."""
+    def run_command(
+        self,
+        cmd: str,
+        timeout: int = 20,
+        cwd: Optional[str] = None,
+        launch_interactive_in_terminal: bool = False,
+    ) -> Dict[str, Any]:
+        """Ejecuta un comando de shell en Linux con soporte para comandos interactivos/TTY."""
         cmd_clean = cmd.strip()
         if not cmd_clean:
             return {"success": False, "output": "Comando vacío", "returncode": -1}
 
-        # Protección básica contra comandos catastróficos en el sistema
-        dangerous_patterns = [
-            r"\brm\s+-[rfR]*\s+/\s*$",
-            r"\brm\s+-[rfR]*\s+/\*",
-            r"\bmkfs\b",
-            r":\(\)\s*\{\s*:\|:&\s*\};:",
-            r"\bdd\s+if=.*of=/dev/sd",
-        ]
-        for pat in dangerous_patterns:
-            if re.search(pat, cmd_clean):
-                return {
-                    "success": False,
-                    "output": f"Comando bloqueado por el protocolo de seguridad de LYLA: '{cmd_clean}'",
-                    "returncode": 1,
-                }
+        if self._is_dangerous_command(cmd_clean):
+            return {
+                "success": False,
+                "output": f"Comando bloqueado por el protocolo de seguridad de LYLA: '{cmd_clean}'",
+                "returncode": 1,
+            }
 
-        target_cwd = Path(cwd).expanduser().resolve() if cwd else self.default_cwd
-        if not target_cwd.exists():
-            target_cwd = Path(os.path.expanduser("~"))
+        target_cwd = self._resolve_cwd(cwd)
+
+        if self.is_interactive_command(cmd_clean):
+            if launch_interactive_in_terminal:
+                return self.launch_in_terminal(cmd_clean, cwd=str(target_cwd))
+            return {
+                "success": False,
+                "needs_tty": True,
+                "output": (
+                    f"El comando '{cmd_clean}' requiere una terminal interactiva (TTY) "
+                    "y no puede ejecutarse capturado en segundo plano."
+                ),
+                "returncode": 1,
+            }
 
         try:
             res = subprocess.run(
                 cmd_clean,
                 shell=True,
                 cwd=str(target_cwd),
+                env=self._build_env(),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -71,12 +501,16 @@ class TerminalTools:
             out = res.stdout.strip()
             err = res.stderr.strip()
             combined = out if not err else (f"{out}\n{err}".strip() if out else err)
+            needs_tty = res.returncode != 0 and self.has_tty_error(combined)
+            if needs_tty and launch_interactive_in_terminal:
+                return self.launch_in_terminal(cmd_clean, cwd=str(target_cwd))
             return {
                 "success": res.returncode == 0,
                 "stdout": out,
                 "stderr": err,
                 "output": combined or "(Comando ejecutado sin salida)",
                 "returncode": res.returncode,
+                "needs_tty": needs_tty,
             }
         except subprocess.TimeoutExpired:
             return {
@@ -141,22 +575,26 @@ class TerminalTools:
 
         cmd_target = app_map.get(name, app_name.strip())
 
-        parts = shlex.split(cmd_target)
+        try:
+            parts = shlex.split(cmd_target)
+        except ValueError:
+            return {"success": False, "app": app_name, "message": "Nombre de aplicación inválido."}
         if not parts:
             return {"success": False, "app": app_name, "message": "Nombre de aplicación inválido."}
 
         bin_name = parts[0]
-
-        resolved = shutil.which(bin_name)
+        env = self._build_env()
+        resolved = shutil.which(bin_name, path=env.get("PATH"))
         if not resolved and Path(bin_name).exists():
             resolved = str(Path(bin_name).resolve())
 
         if not resolved:
             # Intentar con gtk-launch
-            if shutil.which("gtk-launch"):
+            if shutil.which("gtk-launch", path=env.get("PATH")):
                 try:
                     subprocess.Popen(
                         ["gtk-launch", bin_name],
+                        env=env,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
@@ -174,9 +612,25 @@ class TerminalTools:
                 "message": f"No se encontró el ejecutable '{bin_name}' en el sistema.",
             }
 
+        if Path(bin_name).name.lower() in self._TUI_APP_BINARIES:
+            term_cmd = shlex.join([resolved, *parts[1:]])
+            term_res = self.launch_in_terminal(term_cmd)
+            if term_res["success"]:
+                return {
+                    "success": True,
+                    "app": bin_name,
+                    "message": f"Aplicación de terminal '{bin_name}' iniciada en {term_res['terminal']}.",
+                }
+            return {
+                "success": False,
+                "app": bin_name,
+                "message": term_res["output"],
+            }
+
         try:
             subprocess.Popen(
                 parts,
+                env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,

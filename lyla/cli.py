@@ -247,9 +247,26 @@ def main():
                 if not cmd_arg:
                     print(f"\n{YELLOW}Uso: /run <comando de bash> (ej. /run ls -la ~/Proyectos){RESET}\n")
                 else:
-                    res = agent.terminal.run_command(cmd_arg)
-                    color = GREEN if res["success"] else YELLOW
-                    print(f"\n{color}  [Terminal: `{cmd_arg}`]{RESET}\n{res['output']}\n")
+                    if agent.terminal.has_interactive_tty():
+                        if agent.terminal.is_interactive_command(cmd_arg):
+                            print(f"\n{CYAN}  [Terminal interactiva: `{cmd_arg}`]{RESET}\n")
+                            res = agent.terminal.run_interactive_in_current_tty(cmd_arg)
+                            color = GREEN if res["success"] else YELLOW
+                            print(f"\n{color}  {res['output']}{RESET}\n")
+                        else:
+                            res = agent.terminal.run_command(cmd_arg)
+                            if not res["success"] and res.get("needs_tty"):
+                                print(f"\n{CYAN}  [Requiere TTY — abriendo en terminal interactiva: `{cmd_arg}`]{RESET}\n")
+                                res = agent.terminal.run_interactive_in_current_tty(cmd_arg)
+                                color = GREEN if res["success"] else YELLOW
+                                print(f"\n{color}  {res['output']}{RESET}\n")
+                            else:
+                                color = GREEN if res["success"] else YELLOW
+                                print(f"\n{color}  [Terminal: `{cmd_arg}`]{RESET}\n{res['output']}\n")
+                    else:
+                        res = agent.terminal.run_command(cmd_arg, launch_interactive_in_terminal=True)
+                        color = GREEN if res["success"] else YELLOW
+                        print(f"\n{color}  [Terminal: `{cmd_arg}`]{RESET}\n{res['output']}\n")
                 continue
 
             elif cmd in ["/open", "open", "/abrir", "abrir"]:

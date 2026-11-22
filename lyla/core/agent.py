@@ -119,6 +119,7 @@ class LylaAgent:
             " • Escribir o editar archivos de código o scripts: `[WRITE_FILE: /ruta/archivo.py <<EOF\ncontenido\nEOF]`\n"
             " • Leer archivos existentes: `[READ_FILE: /ruta/archivo]`\n"
             " • Ejecutar comandos en la terminal de Linux (inspeccionar archivos, git, paquetes, etc.): `[EXEC: comando_bash]`\n"
+            "   (Para herramientas interactivas/TUI que necesitan TTY como `agy`, `nvim` o `htop`, usa `[CMD: /run comando]` o `[OPEN_APP: comando]` para abrirlas en una terminal real.)\n"
             " • Buscar noticias o información actual en internet (ÚSALA SIEMPRE para buscar en internet/noticias en lugar de curl): `[WEB_SEARCH: consulta]`\n"
             " • Leer el contenido de una página o feed RSS específico: `[FETCH_URL: https://...]`\n"
             " • Cambiar tu tema UI y personalidad (SOLO si Víctor lo pide explícitamente): `[THEME_SET: id_o_nombre]`\n"
@@ -510,7 +511,7 @@ class LylaAgent:
         if canon == "run":
             if not cmd_arg:
                 return {"text": "  Uso: /run <comando de bash> (ej. /run ls -la ~/Proyectos)", "voice_enabled": voice_enabled, "is_info": False, "tag": "Terminal", "success": False}
-            res = self.terminal.run_command(cmd_arg)
+            res = self.terminal.run_command(cmd_arg, launch_interactive_in_terminal=True)
             icon = "" if res["success"] else ""
             return {"text": f"{icon}  [Terminal: `{cmd_arg}`]\n{res['output']}", "voice_enabled": voice_enabled, "is_info": True, "tag": "Terminal", "success": res["success"]}
 
